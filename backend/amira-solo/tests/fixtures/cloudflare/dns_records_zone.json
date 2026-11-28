@@ -1,0 +1,9 @@
+[
+  {"id":"rec-apex-a","type":"A","name":"example.com","content":"192.0.2.10","ttl":1,"proxied":true,"priority":null},
+  {"id":"rec-www-cname","type":"CNAME","name":"www.example.com","content":"example.com","ttl":1,"proxied":true,"priority":null},
+  {"id":"rec-mx-google","type":"MX","name":"example.com","content":"aspmx.l.google.com","ttl":1,"proxied":false,"priority":1},
+  {"id":"rec-spf","type":"TXT","name":"example.com","content":"\"v=spf1 include:_spf.google.com ~all\"","ttl":1,"proxied":false,"priority":null},
+  {"id":"rec-blog-a","type":"A","name":"blog.example.com","content":"198.51.100.20","ttl":300,"proxied":false,"priority":null},
+  {"id":"rec-app-a","type":"A","name":"app.example.com","content":"192.0.2.10","ttl":1,"proxied":false,"priority":null},
+  {"id":"rec-app-txt","type":"TXT","name":"app.example.com","content":"\"verification=abc\"","ttl":1,"proxied":false,"priority":null}
+]

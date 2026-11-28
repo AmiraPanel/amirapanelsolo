@@ -1,0 +1,23 @@
+# Rust
+backend/target/
+
+# Frontend
+node_modules/
+frontends/solo/build/
+frontends/solo/.svelte-kit/
+frontends/solo/test-results/
+frontends/solo/playwright-report/
+integrations/openclaw/dist/
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+config/solo.toml
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store

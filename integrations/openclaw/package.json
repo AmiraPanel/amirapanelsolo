@@ -1,0 +1,43 @@
+{
+  "name": "@amira/openclaw-skill",
+  "version": "1.0.0",
+  "description": "Amira Solo server management skill for OpenClaw — manage your VPS from WhatsApp, Telegram, Discord, and 20+ messaging platforms",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "prepublishOnly": "npm run build"
+  },
+  "openclaw": {
+    "extensions": [
+      "dist/index.js"
+    ]
+  },
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "amira",
+    "hosting",
+    "mcp",
+    "vps",
+    "server-management",
+    "whatsapp",
+    "telegram",
+    "discord"
+  ],
+  "author": "MTS — Multimedia & Technology Solutions",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://amirapanel.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/amirapanel/openclaw-skill"
+  },
+  "devDependencies": {
+    "@types/node": "^25.3.3",
+    "typescript": "^5.4.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "amira-miraserve"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "MiraServe web server backend for Amira panels: neutral site model, KDL generator, per-site validation, atomic apply with rollback. Shared by Solo (staging variant) and, later, Pro."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+libc.workspace = true
+# An independent KDL parser: the escaping tests parse what the generator
+# writes and compare it with the input. (4.x because 6.x, the one MiraServe
+# uses, needs Rust 1.95 and this workspace builds with 1.93; quoted strings
+# are the same in both.)
+kdl = "4.7.1"
+# Only to try the hotlink patterns the generator builds against real text.
+regex-lite.workspace = true

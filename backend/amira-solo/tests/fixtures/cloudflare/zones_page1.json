@@ -1,0 +1,43 @@
+{
+  "result": [
+    {
+      "id": "683d1b3652548b2a277ae06f2dcf0001",
+      "name": "example.com",
+      "status": "active",
+      "paused": false,
+      "type": "full",
+      "name_servers": ["art.ns.cloudflare.com", "lily.ns.cloudflare.com"],
+      "original_name_servers": null,
+      "account": { "id": "0123456789abcdef0123456789ab0000", "name": "Example's Account" },
+      "permissions": ["#dns_records:read", "#zone:read", "#dns_records:edit"],
+      "plan": { "id": "0feeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "name": "Free Website", "price": 0, "legacy_id": "free" }
+    },
+    {
+      "id": "683d1b3652548b2a277ae06f2dcf0002",
+      "name": "example.org",
+      "status": "pending",
+      "paused": false,
+      "type": "full",
+      "name_servers": ["art.ns.cloudflare.com", "lily.ns.cloudflare.com"],
+      "original_name_servers": ["ns1.registrar.example", "ns2.registrar.example"],
+      "account": { "id": "0123456789abcdef0123456789ab0000", "name": "Example's Account" },
+      "permissions": ["#dns_records:read", "#zone:read"],
+      "plan": { "id": "0feeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "name": "Free Website", "price": 0, "legacy_id": "free" }
+    },
+    {
+      "id": "683d1b3652548b2a277ae06f2dcf0003",
+      "name": "shop.example.net",
+      "status": "active",
+      "paused": true,
+      "type": "partial",
+      "name_servers": [],
+      "account": { "id": "0123456789abcdef0123456789ab0000", "name": "Example's Account" },
+      "permissions": ["#dns_records:read", "#zone:read", "#dns_records:edit"],
+      "plan": { "id": "94f3b7b768b0458b56d2cac4fe5ec0f9", "name": "Pro Website", "price": 20, "legacy_id": "pro" }
+    }
+  ],
+  "result_info": { "page": 1, "per_page": 50, "total_pages": 1, "count": 3, "total_count": 3 },
+  "success": true,
+  "errors": [],
+  "messages": []
+}

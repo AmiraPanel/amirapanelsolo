@@ -1,0 +1,104 @@
+# Amira Solo — Reference Configuration
+# Copy to /opt/amira-solo/config/solo.toml and adjust for your server.
+
+# ---------- Server (Rust backend listener) ----------
+# This is the internal port the Rust binary listens on.
+# Nginx proxies port 443 (primary) and 3080 (fallback) → this port.
+[server]
+host = "127.0.0.1"
+port = 3090
+
+# ---------- Database ----------
+[database]
+url = "postgres://amira_solo:CHANGE_ME@localhost/amira_solo"
+
+# ---------- File system paths ----------
+[paths]
+home_base = "/home"
+nginx_conf_dir = "/etc/nginx"
+nginx_sites_available = "/etc/nginx/sites-available"
+nginx_sites_enabled = "/etc/nginx/sites-enabled"
+nginx_snippets_dir = "/etc/nginx/amira.d"
+acme_challenge_dir = "/opt/amira-solo/acme-challenges"
+backup_dir = "/opt/amira-solo/backups"
+
+# ---------- Panel settings ----------
+# base_url is the external URL users access (Nginx serves on port 443).
+# Port 3080 is kept as a fallback listener.
+[panel]
+base_url = "https://your-server.example.com"
+port = 3080
+
+# ---------- JWT ----------
+[jwt]
+secret = "CHANGE_ME_TO_A_RANDOM_64_CHAR_STRING"
+access_token_expiry = 900        # 15 minutes
+refresh_token_expiry = 604800    # 7 days
+
+# ---------- SSL (ACME/Let's Encrypt) ----------
+# [ssl]
+# acme_directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+# cert_base_dir = "/opt/amira-solo/ssl/certs"
+# acme_challenge_dir = "/opt/amira-solo/acme-challenges"
+# acme_contact_email = "admin@your-server.example.com"
+
+# ---------- DNS (PowerDNS) ----------
+[dns]
+powerdns_api_url = "http://127.0.0.1:8081"
+powerdns_api_key = "CHANGE_ME"
+nameservers = ["ns1.your-server.example.com", "ns2.your-server.example.com"]
+server_ipv4 = "YOUR_SERVER_IP"
+server_ipv6 = ""
+
+# ---------- Email (Postfix/Dovecot) ----------
+[email]
+virtual_domains_map = "/etc/postfix/virtual_domains"
+virtual_mailbox_maps = "/etc/postfix/virtual_mailbox_maps"
+virtual_alias_maps = "/etc/postfix/virtual_alias_maps"
+dovecot_users_file = "/etc/dovecot/users"
+mail_base_dir = "/var/mail/vhosts"
+dkim_key_dir = "/etc/opendkim/keys"
+
+# ---------- MySQL (hosting client databases) ----------
+[mysql]
+host = "localhost"
+port = 3306
+# root_password is what the panel actually reads (config::MysqlConfig).
+root_password = "CHANGE_ME"
+# credentials_file is written by the installer at a root-owned path (root:amira
+# 0640 — readable by the panel, not writable by it). The panel connects with
+# root_password above.
+credentials_file = "/usr/local/lib/amira-solo/my.cnf"
+
+# ---------- PostgreSQL (hosting client databases, port 5433) ----------
+[postgres_user]
+host = "localhost"
+port = 5433
+
+# ---------- Terminal ----------
+[terminal]
+ttyd_path = "/usr/local/bin/ttyd"
+code_server_path = "/usr/bin/code-server"
+# Solo is single-user — sandbox disabled by default (no multi-user isolation needed)
+sandbox_enabled = false
+# Nginx reverse proxy SSL for terminal sessions (recommended)
+# proxy_ssl_cert = "/etc/letsencrypt/live/your-domain.com/fullchain.pem"
+# proxy_ssl_key = "/etc/letsencrypt/live/your-domain.com/privkey.pem"
+
+# ---------- Monitoring ----------
+[monitoring]
+collection_interval_secs = 5
+aggregation_interval_secs = 300
+
+# ---------- Backups ----------
+[backups]
+backup_dir = "/opt/amira-solo/backups"
+# 32-byte hex key for AES-256-GCM encryption (Cloudflare API tokens, backup encryption).
+# Generate with: openssl rand -hex 32
+encryption_key = "CHANGE_ME"
+
+# ---------- Redis ----------
+[redis]
+host = "127.0.0.1"
+port = 6379
+# password = "CHANGE_ME"

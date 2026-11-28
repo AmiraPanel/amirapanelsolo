@@ -1,0 +1,21 @@
+{
+  "name": "@amira/openclaw-skill",
+  "displayName": "Amira Solo — Server Management",
+  "description": "Manage your VPS from WhatsApp, Telegram, Discord, and 20+ messaging platforms via Amira Solo's MCP tools.",
+  "version": "1.0.0",
+  "type": "tool",
+  "configSchema": {
+    "amiraUrl": {
+      "type": "string",
+      "description": "Amira Solo panel URL (e.g. https://your-server:3080). Auto-detected on localhost if empty. Must be https:// (http:// only for 127.0.0.1/localhost).",
+      "pattern": "^$|^https://[^\\s/?#@]+(/[^\\s?#]*)?$|^http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:[0-9]{1,5})?(/[^\\s?#]*)?$",
+      "default": ""
+    },
+    "apiKey": {
+      "type": "string",
+      "description": "Amira Solo API key (starts with amira_key_). Get one from the MCP page in your panel.",
+      "required": true
+    }
+  },
+  "skillFile": "SKILL.md"
+}

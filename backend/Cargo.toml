@@ -1,0 +1,75 @@
+[workspace]
+members = ["amira-guard", "amira-miraserve", "amira-solo", "amira-updates", "amira-waf"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["Multimedia & Technology Solutions Sole Co., LTD"]
+
+[workspace.dependencies]
+aes-gcm = "0.10"
+ammonia = "4"
+anyhow = "1"
+async-imap = { version = "0.11", default-features = false, features = ["runtime-tokio"] }
+axum = { version = "0.8", features = ["macros", "ws"] }
+axum-extra = { version = "0.10", features = ["multipart"] }
+base32 = "0.5"
+base64 = "0.22"
+bcrypt = "0.16"
+chrono = { version = "0.4", features = ["serde"] }
+csv = "1"
+dashmap = "6"
+dotenvy = "0.15"
+flate2 = "1"
+fs2 = "0.4"
+hex = "0.4"
+hmac = "0.12"
+instant-acme = "0.8"
+ipnetwork = "0.20"
+jsonwebtoken = "9"
+lettre = { version = "0.11", features = ["tokio1-native-tls", "builder"] }
+libc = "0.2"
+mail-parser = "0.11"
+maxminddb = "0.32"
+pem = "3"
+rand = "0.8"
+rcgen = "0.13"
+regex-lite = "0.1"
+reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"] }
+rustls = { version = "0.23", features = ["ring"] }
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-native-tls",
+    "postgres",
+    "mysql",
+    "macros",
+    "migrate",
+    "json",
+    "chrono",
+    "uuid",
+    "ipnetwork",
+] }
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-native-tls = "0.3"
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "0.8"
+totp-rs = { version = "5", features = ["otpauth", "qr", "gen_secret"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+url = "2"
+urlencoding = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+validator = { version = "0.19", features = ["derive"] }
+x509-parser = "0.16"
+zip = { version = "2", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "deflate64", "lzma", "time", "xz"] }  # all but zstd (RUSTSEC-2026-0391: fix needs zstd 0.14, zip 2 pins 0.13)

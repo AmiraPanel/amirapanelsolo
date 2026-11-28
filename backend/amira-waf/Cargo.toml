@@ -1,0 +1,17 @@
+[package]
+name = "amira-waf"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "ModSecurity/OWASP CRS helpers shared by Amira Pro and Amira Solo: default false-positive exclusions, per-site WAF exceptions (validation + rendering) and plain-language WAF event explanations."
+
+[dependencies]
+serde.workspace = true
+regex-lite.workspace = true
+serde_json.workspace = true
+
+# The Solo Full parts of this crate are not in this repository;
+# `cfg(feature = "full")` items that remain never compile here.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("full"))'] }

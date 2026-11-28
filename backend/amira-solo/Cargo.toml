@@ -1,0 +1,90 @@
+[package]
+name = "amira-solo"
+version = "1.30.1"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Amira Solo — lightweight single-user VPS panel"
+
+[[bin]]
+name = "amira-solo"
+path = "src/main.rs"
+
+[dependencies]
+# ModSecurity defaults, per-site WAF exceptions, WAF event explanations (shared with Pro).
+amira-waf = { path = "../amira-waf", default-features = false }
+# MiraServe web server backend (staging variant; `[web] server = "miraserve"`).
+amira-miraserve = { path = "../amira-miraserve" }
+# AI Security Guard (crate feature `full`) and the pure checks Community also
+# uses (kernel advisories, container list, Discord payloads).
+amira-guard = { path = "../amira-guard", default-features = false }
+# Automatic OS updates and the maintenance window (shared with Pro).
+amira-updates = { path = "../amira-updates" }
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Compose-file parsing (MCP deploy_compose sanitizer). Pinned to match amira-api.
+serde_yaml = "0.9.34"
+toml.workspace = true
+jsonwebtoken.workspace = true
+bcrypt.workspace = true
+totp-rs.workspace = true
+base32.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+dotenvy.workspace = true
+regex-lite.workspace = true
+validator.workspace = true
+axum-extra.workspace = true
+tokio-util.workspace = true
+zip.workspace = true
+flate2.workspace = true
+maxminddb.workspace = true
+tar.workspace = true
+instant-acme.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+x509-parser.workspace = true
+pem.workspace = true
+libc.workspace = true
+fs2.workspace = true
+aes-gcm.workspace = true
+rand.workspace = true
+# Weak-password check of imported SHA512-CRYPT mailbox hashes
+# (services::mail_login_guard); same version as amira-api.
+sha-crypt = "0.5"
+hex.workspace = true
+base64.workspace = true
+csv.workspace = true
+tokio-stream.workspace = true
+dashmap.workspace = true
+semver.workspace = true
+urlencoding.workspace = true
+lettre.workspace = true
+tempfile.workspace = true
+url.workspace = true
+webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation", "conditional-ui"] }
+ipnetwork.workspace = true
+# Amira Webmail (services/webmail): IMAP, MIME parsing, HTML sanitizing,
+# STARTTLS to the local Dovecot.
+async-imap.workspace = true
+mail-parser.workspace = true
+ammonia.workspace = true
+tokio-native-tls.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+
+# Solo Full is built from the proprietary monorepo with `--features full`.
+# This repository has no Full code; `cfg(feature = "full")` blocks that remain
+# in shared files never compile here.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("full"))'] }

@@ -1,0 +1,36 @@
+{
+  "success": true,
+  "errors": [],
+  "messages": [],
+  "result": {
+    "id": "4b342eb8fbdbefa7b24dba82d7af0000",
+    "name": "Amira Panel",
+    "status": "active",
+    "issued_on": "2026-09-18T08:00:00Z",
+    "modified_on": "2026-10-06T08:00:00Z",
+    "not_before": null,
+    "expires_on": null,
+    "policies": [
+      {
+        "id": "f267e341f3dd4697bd3b9f71dd96247f",
+        "effect": "allow",
+        "resources": { "com.cloudflare.api.account.zone.*": "*" },
+        "permission_groups": [
+          { "id": "c8fed203ed3043cba015a93ad1616f1f", "name": "Zone Read" },
+          { "id": "4755a26eedb94da69e1066d98aa820be", "name": "DNS Write" }
+        ]
+      },
+      {
+        "id": "a1b2c3",
+        "effect": "deny",
+        "resources": { "com.cloudflare.api.account.0123456789abcdef0123456789ab0000": "*" },
+        "permission_groups": [
+          { "id": "c07321b023e944ff818fec44d8203567", "name": "Cloudflare Tunnel Write" }
+        ]
+      }
+    ],
+    "condition": {
+      "request_ip": { "in": ["198.51.100.7/32", "2001:db8::/64"], "not_in": [] }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+Amira Solo Community
+Copyright (C) 2026 Multimedia & Technology Solutions Sole Co., LTD
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License, version 3 only
+(SPDX-License-Identifier: AGPL-3.0-only), as published by the Free Software
+Foundation. It is distributed WITHOUT ANY WARRANTY; without even the implied
+warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the file
+LICENSE for the full text.
+
+If you modify this program and let users interact with it over a network, the
+AGPL requires you to offer them the source code of your version. Community
+panels link to their source from the sidebar ("Source code (AGPLv3)").
+
+"Amira", "Amira Panel", "Amira Solo", "AmiraTech" and the Amira logos are
+trademarks of Multimedia & Technology Solutions Sole Co., LTD. The AGPL does
+not grant rights to them; see TRADEMARKS.md.
+
+MiraServe
+---------
+The release package of Amira Solo installs MiraServe 0.1.5 as its default web
+server. MiraServe is separate free software, licensed under the Apache License
+2.0 or the MIT License, at your option (Apache-2.0 OR MIT). It is not built
+from this repository. Its source: https://github.com/MiraServe/miraserve;
+binaries and checksums: https://miraserve.org/dl/v0.1.5/. Its licence files
+and third-party notices are in the package's miraserve/ folder.
+
+Third-party software
+--------------------
+Amira Solo is built from third-party Rust crates and npm packages, each under
+its own licence. THIRD-PARTY-NOTICES.md lists them with their versions and
+licences; it is generated from backend/Cargo.lock and
+frontends/solo/package-lock.json at each release.
+
+Data downloaded at run time: IP geolocation and network data by DB-IP
+(https://db-ip.com), licensed under CC BY 4.0.
