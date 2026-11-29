@@ -62,8 +62,7 @@ fn validate_app_type(app_type: &str) -> Result<(), AppError> {
 }
 
 /// Public wrapper for MCP deploy tool access.
-// Used by the Solo Full `deploy_binary` MCP tool.
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
+// Used by the `deploy_binary` MCP tool.
 pub fn validate_args_pub(args: &str) -> Result<(), AppError> {
     validate_args(args)
 }
@@ -551,8 +550,7 @@ pub(crate) async fn prepare_app_directory(
 
 /// Resolve an app-relative file path, create its parent as the hosting user,
 /// and reject any existing symlink that changes the expected canonical path.
-// Used by the Solo Full `deploy_binary` MCP tool.
-#[cfg_attr(not(feature = "full"), allow(dead_code))]
+// Used by the `deploy_binary` MCP tool.
 pub(crate) async fn prepare_app_file_path(
     home_base: &str,
     system_user: &str,
@@ -3211,6 +3209,11 @@ mod stored_env_tests {
                 assert!(body.find(later).is_some_and(|i| i > lock), "{f}: {later} before the lock");
             }
         }
+        // deploy_binary is in every edition since 1.30.2.
+        let binary = include_str!("../mcp/tools/deploy_binary.rs");
+        let lock = binary.find("hold_domain_apps(").expect("deploy_binary: no domain lock");
+        assert!(binary.find("INSERT INTO apps").is_some_and(|i| i > lock));
+        assert!(binary.find("reserve_app_port(").is_some_and(|i| i > lock));
     }
 
     /// Only "no such unit" is a stop.

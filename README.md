@@ -6,7 +6,7 @@ Amira Solo is a hosting control panel for one server and one owner: your VPS, a
 machine at home, or a box in the office. It is Cloudflare-first. Cloudflare
 Tunnel serves your sites from a server behind NAT, and Cloudflare Access puts a
 login in front of the admin areas. AI assistants can run the server for you
-through 159 built-in MCP tools.
+through 163 built-in MCP tools.
 
 This repository is the **Community edition**, free and open source under the
 [GNU AGPLv3](LICENSE). It is built by [AmiraTech](https://amiratech.io) (a brand of Multimedia & Technology Solutions Sole Co., LTD),
@@ -33,7 +33,7 @@ which also sells Solo Full and Amira Agency on
 - **Security:** firewall (UFW), fail2ban, ModSecurity WAF with the OWASP Core Rule Set (on Nginx), IP block lists, the Security Checkup, automatic OS security updates, and malware/rootkit/Lynis scans from the UI.
 - **Backups:** local backups with schedules.
 - **Monitoring:** CPU, memory, disk and network charts, a live view of each app, service status and alerts.
-- **AI:** 159 MCP tools that let Claude, ChatGPT and other MCP clients manage domains, SSL, DNS, email, databases, files (including resumable large uploads), WordPress, apps and Docker. Every call is authenticated, scoped and audited.
+- **AI:** 163 MCP tools that let Claude, ChatGPT and other MCP clients manage domains, SSL, DNS, email, databases, files (including resumable large uploads), WordPress, apps and Docker. Every call is authenticated, scoped and audited.
 
 ## Community and Solo Full
 
@@ -41,8 +41,8 @@ which also sells Solo Full and Amira Agency on
 |---|---|---|
 | Everything listed above | ✅ | ✅ |
 | Cloudflare Tunnel and Access | ✅ | ✅ |
-| MCP tools | 159 | 211 |
-| AI automation tools (binary and e-commerce deploys, git deploy, security automation) | — | ✅ |
+| MCP tools | 163 | 211 |
+| AI automation tools (e-commerce store deploys, security automation) | — | ✅ |
 | Bot Protection (bot activity per site, scraping detection, Auto-protect, outgoing connection limits) | — | ✅ |
 | WordPress Security & Toolkit (daily scans, known plugin vulnerabilities, break-in checks, virtual patches, clone to staging, per-site backups) | — | ✅ |
 | AI Security Guard (stops web shells, miners and mailbox takeovers; optional AI investigator) | — | ✅ |
@@ -70,7 +70,7 @@ that also contains Solo Full, which stays locked without a license. Without a
 license it gives you exactly the Community feature set described here. To run
 only code from this repository, build it yourself (below).
 
-The release package installs **MiraServe 0.1.5** as the web server. MiraServe
+The release package installs **MiraServe 0.1.8** as the web server. MiraServe
 is separate free software (Apache-2.0 OR MIT), not built from this repository;
 see [docs/MIRASERVE.md](docs/MIRASERVE.md). To install Nginx instead, run the
 installer with `AMIRA_SOLO_WEB_SERVER=nginx`.
@@ -146,8 +146,8 @@ bash installer/solo/build-release.sh --skip-build --nginx-only
 
 MiraServe is not part of this repository. Build it from
 [github.com/MiraServe/miraserve](https://github.com/MiraServe/miraserve)
-(MiraServe 0.1.5), or download that release from
-[miraserve.org/dl/v0.1.5](https://miraserve.org/dl/v0.1.5/). Its licence files
+(MiraServe 0.1.8), or download that release from
+[miraserve.org/dl/v0.1.8](https://miraserve.org/dl/v0.1.8/). Its licence files
 (`LICENSE-APACHE`, `LICENSE-MIT`, `LICENSE-h2-MIT`, `THIRD-PARTY-LICENSES.md`)
 must lie next to the binary you pass to `--with-miraserve`; the package then
 carries them in its `miraserve/` folder. `build-release.sh` accepts only the

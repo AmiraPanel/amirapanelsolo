@@ -232,7 +232,7 @@ pub async fn docker_stop(
     let name = require_container_name(&args)?;
     let container = resolve_container(name, user, state).await?;
     let updated = docker::stop_container(&state.db, container.id, user.id).await?;
-    Ok(ToolsCallResult::json(&updated))
+    crate::mcp::secret_output::container_result(&updated)
 }
 
 pub async fn docker_start(
@@ -243,7 +243,7 @@ pub async fn docker_start(
     let name = require_container_name(&args)?;
     let container = resolve_container(name, user, state).await?;
     let updated = docker::start_container(&state.db, container.id, user.id).await?;
-    Ok(ToolsCallResult::json(&updated))
+    crate::mcp::secret_output::container_result(&updated)
 }
 
 pub async fn docker_restart(
@@ -255,7 +255,7 @@ pub async fn docker_restart(
     let container = resolve_container(name, user, state).await?;
     let updated = docker::restart_container(&state.db, container.id, user.id).await?;
     crate::services::domains::repair_site_of_container(&state.db, &state.config.paths, container.id).await;
-    Ok(ToolsCallResult::json(&updated))
+    crate::mcp::secret_output::container_result(&updated)
 }
 
 pub async fn docker_remove(
@@ -300,16 +300,8 @@ pub async fn docker_inspect(
     let name = require_container_name(&args)?;
     let container = resolve_container(name, user, state).await?;
 
-    // Redact env var values to avoid leaking secrets.
-    let mut result = serde_json::to_value(&container)
-        .map_err(|e| AppError::Internal(format!("serialize: {e}")))?;
-    if let Some(env_obj) = result.get_mut("env_vars").and_then(|v| v.as_object_mut()) {
-        for (_key, val) in env_obj.iter_mut() {
-            *val = json!("***");
-        }
-    }
-
-    Ok(ToolsCallResult::json(&result))
+    // Every env value hidden (secret_output::MASKED).
+    crate::mcp::secret_output::container_result(&container)
 }
 
 pub async fn docker_stats(
@@ -340,7 +332,7 @@ pub async fn docker_rebuild(
     )
     .await?;
     crate::services::domains::repair_site_of_container(&state.db, &state.config.paths, container.id).await;
-    Ok(ToolsCallResult::json(&updated))
+    crate::mcp::secret_output::container_result(&updated)
 }
 
 pub async fn docker_update_env(
@@ -355,30 +347,11 @@ pub async fn docker_update_env(
 
     let container = resolve_container(name, user, state).await?;
 
-    // Merge new env vars with existing ones.
-    let mut merged = match &container.env_vars {
-        Some(existing) => match existing.as_object() {
-            Some(obj) => obj.clone(),
-            None => serde_json::Map::new(),
-        },
-        None => serde_json::Map::new(),
-    };
-
     let new_obj = new_env
         .as_object()
+        .cloned()
         .ok_or_else(|| AppError::BadRequest("env_vars must be a JSON object".into()))?;
-
-    for (key, val) in new_obj {
-        validate_env_key(key)?;
-        let val_str = val.as_str().unwrap_or_default();
-        if val_str.is_empty() {
-            merged.remove(key);
-        } else {
-            merged.insert(key.clone(), val.clone());
-        }
-    }
-
-    let merged_value = Value::Object(merged);
+    let merged_value = Value::Object(merge_env_update(container.env_vars.as_ref(), new_obj)?);
 
     // Update env_vars in the database with account_id guard.
     sqlx::query(
@@ -402,7 +375,53 @@ pub async fn docker_update_env(
     .await?;
     crate::services::domains::repair_site_of_container(&state.db, &state.config.paths, container.id).await;
 
-    Ok(ToolsCallResult::json(&updated))
+    crate::mcp::secret_output::container_result(&updated)
+}
+
+/// The env a `docker_update_env` call stores: the stored env with the given
+/// entries merged in. A placeholder ("[hidden secret: see the panel]",
+/// "***") leaves the stored entry exactly as it is (an empty value
+/// included); one for a name nothing stores is refused. A real empty string
+/// removes the name; any other value replaces it. Pure.
+fn merge_env_update(stored: Option<&Value>, update: serde_json::Map<String, Value>) -> Result<serde_json::Map<String, Value>, AppError> {
+    let mut merged = stored.and_then(Value::as_object).cloned().unwrap_or_default();
+    // Refuses a placeholder for a name without a stored value.
+    let mut checked = update.clone();
+    crate::mcp::secret_output::restore_placeholders(&mut checked, stored)?;
+    for (key, val) in &update {
+        validate_env_key(key)?;
+        if crate::mcp::secret_output::is_placeholder(val) {
+            continue;
+        }
+        if val.as_str().unwrap_or_default().is_empty() {
+            merged.remove(key);
+        } else {
+            merged.insert(key.clone(), val.clone());
+        }
+    }
+    Ok(merged)
+}
+
+#[cfg(test)]
+mod env_update_tests {
+    use super::merge_env_update;
+    use serde_json::json;
+
+    /// A placeholder keeps the stored value exactly, an empty one included;
+    /// an explicit empty string still removes a name.
+    #[test]
+    fn a_placeholder_keeps_a_stored_empty_value_and_a_real_empty_removes() {
+        let stored = json!({"EMPTY": "", "SECRET": "s3cr3t", "OLD": "x"});
+        let update = json!({"EMPTY": "***", "SECRET": "[hidden secret: see the panel]", "OLD": "", "NEW": "1"});
+        let out = merge_env_update(Some(&stored), update.as_object().unwrap().clone()).unwrap();
+        assert_eq!(out.get("EMPTY"), Some(&json!("")), "the empty value is kept, not removed");
+        assert_eq!(out.get("SECRET"), Some(&json!("s3cr3t")));
+        assert!(!out.contains_key("OLD"), "an explicit empty string removes the name");
+        assert_eq!(out.get("NEW"), Some(&json!("1")));
+        // A placeholder for a name nothing stores: refused.
+        let err = merge_env_update(Some(&stored), json!({"NOPE": "***"}).as_object().unwrap().clone());
+        assert!(err.is_err());
+    }
 }
 
 pub async fn docker_prune(

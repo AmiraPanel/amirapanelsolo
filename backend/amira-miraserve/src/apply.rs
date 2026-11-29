@@ -161,6 +161,18 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// W015 "zero site blocks": expected when the server block is checked alone.
 const NO_SITES_WARNING: &str = "W015";
 
+/// Warnings that are always about ONE site, never about the server: W033
+/// (MiraServe 0.1.8), a site's FastCGI socket the checking account cannot
+/// read and write. Not accepted: the site it names is left out with the
+/// reason, like a site error. Such a warning never fails the whole apply:
+/// one that names no site (no key path, no line in a site block) does not
+/// block at all, and the server block checked alone ignores it.
+pub const PER_SITE_WARNINGS: &[&str] = &["W033"];
+
+fn is_per_site_warning(issue: &Issue) -> bool {
+    PER_SITE_WARNINGS.contains(&issue.code.as_str())
+}
+
 fn run(argv: &[String], extra: Option<&Path>) -> Result<(), String> {
     run_out(argv, extra).map(|_| ())
 }
@@ -535,7 +547,7 @@ impl Applier {
     /// Problems of the server block on its own.
     fn server_issues(&self, server_text: &str) -> Result<Vec<Issue>, ApplyError> {
         let report = self.check_text(server_text)?;
-        Ok(self.blocking(&report).into_iter().filter(|i| i.code != NO_SITES_WARNING).collect())
+        Ok(self.blocking(&report).into_iter().filter(|i| i.code != NO_SITES_WARNING && !is_per_site_warning(i)).collect())
     }
 
     /// Check one site block together with the server block, the way a panel
@@ -583,7 +595,9 @@ impl Applier {
             good.retain(|s| !rendered.skipped.iter().any(|k| k.id == s.id));
 
             let report = self.check_text(&rendered.text)?;
-            let issues = self.blocking(&report);
+            // A per-site warning that names no site cannot leave a site out:
+            // it does not block (PER_SITE_WARNINGS).
+            let issues: Vec<Issue> = self.blocking(&report).into_iter().filter(|i| !is_per_site_warning(i) || site_of(&rendered, i).is_some()).collect();
             if issues.is_empty() {
                 let mut warnings: Vec<SiteFailure> = Vec::new();
                 for w in &report.warnings {

@@ -935,7 +935,7 @@ server_off() {
 # sw_stop_note <server>: a server that ended with an error when it was
 # stopped is said, never a reason to stop a switch or a roll back. (Only
 # when it was not "failed" already before this stop.) (MiraServe
-# 149324c and later exit non-zero when access-log lines could not be written
+# 0.1.0 and later exit non-zero when access-log lines could not be written
 # at the stop — "… not written; they are lost"; systemd keeps the unit
 # "failed" until it is started again.)
 sw_stop_note() {

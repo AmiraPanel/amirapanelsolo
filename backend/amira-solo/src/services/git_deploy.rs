@@ -333,6 +333,38 @@ pub async fn remove_git_deploy(
 
 /// Trigger a deploy (runs in background). Returns the created deploy event
 /// immediately with `status = "pending"`.
+/// The values `deploy_events.trigger` accepts (its CHECK constraint, in
+/// migrations/20260301000002_hosting.sql); a test compares the two.
+pub const DEPLOY_TRIGGERS: &[&str] = &["webhook", "manual", "initial"];
+/// A deploy asked for by a person or a tool (REST, MCP).
+pub const TRIGGER_MANUAL: &str = "manual";
+
+/// The deploy's event row, claimed in one statement: no row while another
+/// deploy of the app is pending or running (`None`).
+pub(crate) async fn claim_deploy_event(
+    db: &PgPool,
+    app_id: Uuid,
+    trigger: &str,
+    commit_hash: Option<&str>,
+    commit_message: Option<&str>,
+) -> Result<Option<DeployEvent>, sqlx::Error> {
+    sqlx::query_as::<_, DeployEvent>(
+        r#"INSERT INTO deploy_events (app_id, trigger, commit_hash, commit_message, status)
+           SELECT $1, $2, $3, $4, 'pending'
+           WHERE NOT EXISTS (
+               SELECT 1 FROM deploy_events
+               WHERE app_id = $1 AND status IN ('pending', 'running')
+           )
+           RETURNING *"#,
+    )
+    .bind(app_id)
+    .bind(trigger)
+    .bind(commit_hash)
+    .bind(commit_message)
+    .fetch_optional(db)
+    .await
+}
+
 pub async fn trigger_deploy(
     db: &PgPool,
     app_id: Uuid,
@@ -340,6 +372,9 @@ pub async fn trigger_deploy(
     commit_hash: Option<&str>,
     commit_message: Option<&str>,
 ) -> Result<DeployEvent, AppError> {
+    if !DEPLOY_TRIGGERS.contains(&trigger) {
+        return Err(AppError::Internal(format!("unknown deploy trigger {trigger:?}")));
+    }
     let app = sqlx::query_as::<_, App>("SELECT * FROM apps WHERE id = $1")
         .bind(app_id)
         .fetch_optional(db)
@@ -357,28 +392,16 @@ pub async fn trigger_deploy(
         None => None,
     };
 
-    // Claim the deploy atomically: a separate COUNT followed by an INSERT let
-    // two concurrent requests both pass the check and run two deploys over the
-    // same working tree. `INSERT … WHERE NOT EXISTS` makes the claim and the
-    // check one statement (same fix docker.rs already carries).
-    let event = sqlx::query_as::<_, DeployEvent>(
-        r#"INSERT INTO deploy_events (app_id, trigger, commit_hash, commit_message, status)
-           SELECT $1, $2, $3, $4, 'pending'
-           WHERE NOT EXISTS (
-               SELECT 1 FROM deploy_events
-               WHERE app_id = $1 AND status IN ('pending', 'running')
-           )
-           RETURNING *"#,
-    )
-    .bind(app_id)
-    .bind(trigger)
-    .bind(commit_hash.as_deref())
-    .bind(commit_message)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| {
-        AppError::Conflict("A deploy is already in progress for this app".to_owned())
-    })?;
+    // Everything that can refuse comes before the claim: a claimed event
+    // that never runs would hold off every later deploy of the app.
+    let system_user = get_app_system_user(db, app.account_id).await?;
+
+    // Claim the deploy atomically: the claim and the check for a deploy in
+    // progress are one statement, so two requests never run two deploys over
+    // the same working tree.
+    let event = claim_deploy_event(db, app_id, trigger, commit_hash.as_deref(), commit_message)
+        .await?
+        .ok_or_else(|| AppError::Conflict("A deploy is already in progress for this app".to_owned()))?;
 
     let event_id = event.id;
     let pool = db.clone();
@@ -386,7 +409,6 @@ pub async fn trigger_deploy(
     let branch = app.git_branch.clone().unwrap_or_else(|| "main".to_owned());
     let build_cmd = app.build_command.clone();
     let deploy_cmd = app.deploy_command.clone();
-    let system_user = get_app_system_user(db, app.account_id).await?;
     let app_name = app.name.clone();
 
     // Spawn background deploy task.
@@ -496,10 +518,45 @@ async fn execute_deploy(
     let mut log = String::new();
     let app_dir = format!("/home/{system_user}/apps/{app_name}");
 
-    // Check if the directory exists (initial clone vs pull).
-    let dir_exists = tokio::fs::metadata(&app_dir).await.is_ok();
+    // Asked as the account (the panel's own user may not see into the home),
+    // and of git itself: a linked worktree or a submodule has a `.git` file.
+    // A checkout whose top is the app folder is fetched (its `origin` kept
+    // current); a folder that is not in any repository yet (an app deployed
+    // another way) becomes one; a folder inside another repository is
+    // refused; no folder: cloned.
+    let dir_exists = crate::services::system_user::run_as_user_within(system_user, &["test", "-d", &app_dir], 30).await.is_ok();
 
     if dir_exists {
+        let probe = git_as_user(system_user, &app_dir, &["rev-parse", "--is-inside-work-tree", "--show-prefix"]).await?;
+        let state = classify_checkout(probe.status.success(), &String::from_utf8_lossy(&probe.stdout));
+        log.push_str("=== Git remote ===\n");
+        let steps: Vec<Vec<&str>> = match state {
+            Checkout::Top => {
+                let has_origin = git_as_user(system_user, &app_dir, &["remote", "get-url", "origin"]).await?.status.success();
+                if has_origin {
+                    vec![vec!["remote", "set-url", "origin", git_url]]
+                } else {
+                    vec![vec!["remote", "add", "origin", git_url]]
+                }
+            }
+            Checkout::None => vec![vec!["init", "-q"], vec!["remote", "add", "origin", git_url]],
+            Checkout::Inside(prefix) => {
+                return Err(format!(
+                    "{app_dir} is the folder {prefix} inside another Git repository: deploy into a folder of its own or make it the repository's top"
+                )
+                .into());
+            }
+        };
+        for step in steps {
+            let output = git_as_user(system_user, &app_dir, &step).await?;
+            log.push_str(&String::from_utf8_lossy(&output.stderr).replace(git_url, "<repository>"));
+            if !output.status.success() {
+                // The repository address (it may carry a token) stays out of the message.
+                let shown: Vec<&str> = step.iter().copied().filter(|a| *a != git_url).collect();
+                return Err(format!("git {} failed: {}", shown.join(" "), String::from_utf8_lossy(&output.stderr).replace(git_url, "<repository>")).into());
+            }
+        }
+
         // Git fetch and checkout.
         log.push_str("=== Git fetch ===\n");
         let output = crate::sudo::Sudo::new()
@@ -510,6 +567,8 @@ async fn execute_deploy(
                 "GIT_TERMINAL_PROMPT=0",
                 "GIT_ALLOW_PROTOCOL=https:http:ssh:git",
                 "timeout",
+                "-k",
+                "30",
                 "900",
                 "git",
                 "-C",
@@ -545,6 +604,8 @@ async fn execute_deploy(
                     "GIT_TERMINAL_PROMPT=0",
                     "GIT_ALLOW_PROTOCOL=https:http:ssh:git",
                     "timeout",
+                    "-k",
+                    "30",
                     "900",
                     "git",
                     "-C",
@@ -576,6 +637,8 @@ async fn execute_deploy(
                     "GIT_TERMINAL_PROMPT=0",
                     "GIT_ALLOW_PROTOCOL=https:http:ssh:git",
                     "timeout",
+                    "-k",
+                    "30",
                     "900",
                     "git",
                     "-C",
@@ -608,6 +671,8 @@ async fn execute_deploy(
                 "GIT_TERMINAL_PROMPT=0",
                 "GIT_ALLOW_PROTOCOL=https:http:ssh:git",
                 "timeout",
+                "-k",
+                "30",
                 "900",
                 "git",
                 "clone",
@@ -641,6 +706,8 @@ async fn execute_deploy(
                     "GIT_TERMINAL_PROMPT=0",
                     "GIT_ALLOW_PROTOCOL=https:http:ssh:git",
                     "timeout",
+                    "-k",
+                    "30",
                     "900",
                     "git",
                     "-C",
@@ -694,6 +761,42 @@ async fn execute_deploy(
 
     log.push_str("\n=== Deploy complete ===\n");
     Ok(log)
+}
+
+/// What an existing app folder is to git.
+#[derive(Debug, PartialEq, Eq)]
+enum Checkout {
+    /// The top of a work tree (a clone, a linked worktree, a submodule).
+    Top,
+    /// Inside another repository's work tree, at this path of it.
+    Inside(String),
+    /// In no repository.
+    None,
+}
+
+/// `git rev-parse --is-inside-work-tree --show-prefix` in the folder, read.
+/// Pure.
+fn classify_checkout(success: bool, stdout: &str) -> Checkout {
+    let mut lines = stdout.lines();
+    match (success, lines.next().map(str::trim)) {
+        (true, Some("true")) => match lines.next().map(str::trim).unwrap_or_default() {
+            "" => Checkout::Top,
+            prefix => Checkout::Inside(prefix.trim_end_matches('/').to_owned()),
+        },
+        // Not a work tree (no repository, or inside a `.git` folder).
+        _ => Checkout::None,
+    }
+}
+
+/// `git -C <dir> <args…>` as the account, bounded (60 s, then killed).
+async fn git_as_user(system_user: &str, dir: &str, args: &[&str]) -> Result<std::process::Output, Box<dyn std::error::Error + Send + Sync>> {
+    let mut argv = vec!["-u", system_user, "env", "GIT_TERMINAL_PROMPT=0", "timeout", "-k", "5", "60", "git", "-C", dir];
+    argv.extend_from_slice(args);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(90), crate::sudo::Sudo::new().args(&argv).output())
+        .await
+        // Only the operation: an argument may be the repository address.
+        .map_err(|_| format!("git {} did not finish", args.first().copied().unwrap_or_default()))??;
+    Ok(out)
 }
 
 /// Verify a GitHub webhook signature (`X-Hub-Signature-256` header).
@@ -837,6 +940,125 @@ pub async fn get_git_deploy_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The values of `deploy_events.trigger`'s CHECK, from every migration
+    /// that names the table's trigger constraint.
+    fn table_triggers() -> Vec<String> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        files.sort();
+        let mut found = None;
+        for f in files {
+            let text = std::fs::read_to_string(&f).unwrap();
+            let Some(start) = text.find("CREATE TABLE IF NOT EXISTS deploy_events (") else {
+                let alters = ["ALTER TABLE deploy_events", "ALTER TABLE IF EXISTS deploy_events", "ALTER TABLE public.deploy_events"];
+                assert!(!alters.iter().any(|a| text.contains(a)), "{} changes deploy_events: teach this test", f.display());
+                continue;
+            };
+            let table = &text[start..start + text[start..].find(");").unwrap()];
+            let line = table.lines().find(|l| l.trim_start().starts_with("trigger")).unwrap();
+            let list = &line[line.find("IN (").unwrap() + 4..line.rfind(')').unwrap()];
+            found = Some(list.split(',').map(|v| v.trim().trim_matches(|c| c == '\'' || c == ')').to_owned()).collect::<Vec<_>>());
+        }
+        found.expect("deploy_events is created by a migration")
+    }
+
+    #[test]
+    fn deploy_triggers_are_the_tables() {
+        let mut want = table_triggers();
+        want.sort();
+        let mut have: Vec<String> = DEPLOY_TRIGGERS.iter().map(|s| (*s).to_owned()).collect();
+        have.sort();
+        assert_eq!(have, want);
+        assert!(DEPLOY_TRIGGERS.contains(&TRIGGER_MANUAL));
+    }
+
+    /// Every caller of `trigger_deploy` passes a value the table accepts
+    /// (the MCP tool once passed one it refused, so every call failed).
+    #[test]
+    fn every_caller_passes_a_trigger_the_table_accepts() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut calls = 0;
+        for f in ["routes/apps.rs", "routes/webhooks.rs", "mcp/tools/git_deploy.rs"] {
+            let text = std::fs::read_to_string(root.join(f)).unwrap();
+            for (at, _) in text.match_indices("git_deploy::trigger_deploy(") {
+                let args = &text[at + "git_deploy::trigger_deploy(".len()..];
+                let args = &args[..args.find(')').unwrap()];
+                let third = args.split(',').nth(2).unwrap().trim();
+                let ok = third == "git_deploy::TRIGGER_MANUAL" || DEPLOY_TRIGGERS.iter().any(|t| third == format!("\"{t}\""));
+                assert!(ok, "{f}: trigger {third} is not one of {DEPLOY_TRIGGERS:?}");
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 3, "the REST, webhook and MCP callers");
+    }
+
+    /// The claim's INSERT against the real schema
+    /// (`SOLO_TEST_DATABASE_URL`: a scratch database with every migration):
+    /// for an app id that does not exist, an accepted trigger fails on the
+    /// foreign key (23503) and only an unknown one on the CHECK (23514).
+    #[tokio::test]
+    #[ignore = "needs SOLO_TEST_DATABASE_URL"]
+    async fn db_every_deploy_trigger_passes_the_table_check() {
+        let url = std::env::var("SOLO_TEST_DATABASE_URL").expect("SOLO_TEST_DATABASE_URL");
+        let db = sqlx::PgPool::connect(&url).await.unwrap();
+        let code = |e: sqlx::Error| e.as_database_error().and_then(|d| d.code()).map(|c| c.into_owned());
+        for t in DEPLOY_TRIGGERS {
+            let err = claim_deploy_event(&db, Uuid::new_v4(), t, None, None).await.expect_err("no such app");
+            assert_eq!(code(err).as_deref(), Some("23503"), "trigger {t}");
+        }
+        let err = claim_deploy_event(&db, Uuid::new_v4(), "mcp", None, None).await.expect_err("refused");
+        assert_eq!(code(err).as_deref(), Some("23514"));
+    }
+
+    /// Real git output for a clone, a linked worktree (a `.git` file), a
+    /// folder inside a repository and a plain folder.
+    #[test]
+    fn checkouts_are_told_apart_by_git() {
+        let Ok(v) = std::process::Command::new("git").arg("--version").output() else { return };
+        if !v.status.success() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            std::process::Command::new("git").current_dir(cwd).args(["-c", "user.email=t@t", "-c", "user.name=t"]).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap()
+        };
+        let probe = |p: &std::path::Path| {
+            let o = git(p, &["rev-parse", "--is-inside-work-tree", "--show-prefix"]);
+            classify_checkout(o.status.success(), &String::from_utf8_lossy(&o.stdout))
+        };
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        assert!(git(&repo, &["init", "-q"]).status.success());
+        assert!(git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]).status.success());
+        assert_eq!(probe(&repo), Checkout::Top);
+        let wt = dir.path().join("wt");
+        assert!(git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap()]).status.success());
+        assert!(wt.join(".git").is_file(), "a linked worktree has a .git file");
+        assert_eq!(probe(&wt), Checkout::Top);
+        std::fs::create_dir(repo.join("sub")).unwrap();
+        assert_eq!(probe(&repo.join("sub")), Checkout::Inside("sub".to_owned()));
+        let plain = dir.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(probe(&plain), Checkout::None);
+    }
+
+    #[test]
+    fn checkout_answers_are_read() {
+        assert_eq!(classify_checkout(true, "true\n\n"), Checkout::Top);
+        assert_eq!(classify_checkout(true, "true\napps/x/\n"), Checkout::Inside("apps/x".to_owned()));
+        assert_eq!(classify_checkout(false, ""), Checkout::None);
+        assert_eq!(classify_checkout(true, "false\n"), Checkout::None);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_trigger_is_refused_before_the_database() {
+        // A pool that is never connected: the refusal comes first.
+        let db = sqlx::postgres::PgPoolOptions::new().connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        let err = trigger_deploy(&db, Uuid::new_v4(), "mcp", None, None).await.unwrap_err();
+        assert!(matches!(err, AppError::Internal(ref m) if m.contains("mcp")), "{err:?}");
+    }
 
     #[test]
     fn deploy_commands_run_inside_bounded_sandbox() {

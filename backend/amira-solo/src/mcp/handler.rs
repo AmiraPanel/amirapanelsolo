@@ -453,6 +453,10 @@ async fn handle_tools_call(
 /// `credentials`, and `auth_header` all match.
 const SENSITIVE_KEY_FRAGMENTS: &[&str] = &["pass", "secret", "token", "key", "credential", "auth"];
 
+/// Keys whose value carries a secret inside a longer text (the legacy
+/// webhook URL ends in the webhook secret): redacted whole.
+const SENSITIVE_KEYS: &[&str] = &["legacy_webhook_url"];
+
 /// Keys whose value is an environment map/list: the *values* are redacted while
 /// the variable names are kept, which is what makes a deploy log still useful.
 const ENVIRONMENT_KEYS: &[&str] = &["env_vars", "env", "environment"];
@@ -465,6 +469,7 @@ fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEY_FRAGMENTS
         .iter()
         .any(|fragment| lower.contains(fragment))
+        || SENSITIVE_KEYS.contains(&lower.as_str())
 }
 
 fn is_environment_key(key: &str) -> bool {
@@ -840,6 +845,17 @@ mod tests {
         assert_eq!(out["domain"], json!("example.com"));
         assert_eq!(out["password"], json!("[REDACTED]"));
         assert_eq!(out["api_key"], json!("[REDACTED]"));
+    }
+
+    /// A git_setup_webhook answer: the legacy URL ends in the secret.
+    #[test]
+    fn the_legacy_webhook_url_is_redacted() {
+        let out = redact_sensitive(&json!({
+            "webhook_url": "/api/v1/webhooks/deploy/0a1b",
+            "legacy_webhook_url": "/api/v1/webhooks/deploy/0a1b/0123456789abcdef",
+        }));
+        assert_eq!(out["webhook_url"], json!("/api/v1/webhooks/deploy/0a1b"));
+        assert_eq!(out["legacy_webhook_url"], json!("[REDACTED]"));
     }
 
     #[test]

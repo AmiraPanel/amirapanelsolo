@@ -6,16 +6,25 @@
 //! OAuth client secrets. Every MCP client and the built-in AI assistant
 //! would receive them and pass them on to their AI provider. Values of
 //! secret-looking variables are replaced by [`HIDDEN`] in every tool
-//! result (one place, so a new tool cannot forget it), and a [`HIDDEN`]
-//! value sent back in an env update is dropped, so a read-modify-write by an
-//! AI can never overwrite the real secret with the placeholder.
+//! result (one place, so a new tool cannot forget it). A placeholder sent
+//! back in an env map ([`HIDDEN`], or [`MASKED`] of a container record)
+//! means "keep the stored value": each tool that takes an env map puts the
+//! stored value back for exactly those names ([`restore_placeholders`]), so
+//! a read-modify-write by an AI neither overwrites the real secret with the
+//! placeholder nor deletes it (`update_app_env` replaces the whole env, so
+//! a placeholder left out would delete the value).
 
 use serde_json::Value;
 
 use super::protocol::ToolsCallResult;
+use crate::error::AppError;
 
 /// Placeholder shown instead of a secret value.
 pub const HIDDEN: &str = "[hidden secret: see the panel]";
+
+/// Placeholder a container record shows for EVERY env value
+/// (`list_containers`, `docker_inspect` and every tool that returns one).
+pub const MASKED: &str = "***";
 
 /// Object keys whose value is a map of environment variables.
 const ENV_KEYS: &[&str] = &["env_vars", "env", "environment", "build_args", "secrets"];
@@ -136,12 +145,88 @@ pub fn redact_result(result: &mut ToolsCallResult) {
     }
 }
 
-/// Drop placeholder values from the env map of an update call, so the real
-/// value is kept.
-pub fn strip_placeholders(args: &mut Value) {
-    if let Some(Value::Object(env)) = args.get_mut("env_vars") {
-        env.retain(|_, v| v.as_str() != Some(HIDDEN));
+/// Every env value of a container record replaced by [`MASKED`] (an object,
+/// or the older `[[name, value], …]` pairs), whatever its name.
+pub fn mask_container_env(record: &mut Value) {
+    match record.get_mut("env_vars") {
+        Some(Value::Object(env)) => env.values_mut().for_each(|v| *v = Value::String(MASKED.to_owned())),
+        Some(Value::Array(pairs)) => {
+            for pair in pairs.iter_mut() {
+                if let Some([_, v]) = pair.as_array_mut().map(Vec::as_mut_slice) {
+                    *v = Value::String(MASKED.to_owned());
+                }
+            }
+        }
+        _ => {}
     }
+}
+
+/// A container record as a tool result, every env value [`MASKED`].
+pub fn container_result<T: serde::Serialize>(container: &T) -> Result<ToolsCallResult, AppError> {
+    let mut v = serde_json::to_value(container).map_err(|e| AppError::Internal(format!("serialize: {e}")))?;
+    mask_container_env(&mut v);
+    Ok(ToolsCallResult::json(&v))
+}
+
+/// Whether an env value a caller sent is a placeholder the panel shows
+/// instead of a value.
+pub(crate) fn is_placeholder(value: &Value) -> bool {
+    matches!(value.as_str(), Some(HIDDEN | MASKED))
+}
+
+/// The stored value of `name` that a placeholder stands for, or the refusal.
+fn stored_value(name: &str, placeholder: &str, stored: &[(String, Value)]) -> Result<Value, AppError> {
+    stored
+        .iter()
+        .find(|(k, v)| k == name && !is_placeholder(v))
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| {
+            AppError::BadRequest(format!(
+                "env_vars.{name} is \"{placeholder}\", the placeholder the panel shows instead of a hidden value, \
+                 but {name} has no stored value to keep: send its real value (or leave it out)"
+            ))
+        })
+}
+
+/// Put the stored value back for every entry of `env` that is a
+/// placeholder ([`HIDDEN`], [`MASKED`]): it means "keep the stored value".
+/// `stored`: the env as the panel stores it (an object, or `[[name, value],
+/// …]` pairs), `None` when nothing is stored (a new app or container). A
+/// placeholder for a name without a stored value is refused. Other entries
+/// are left as they are (a new value replaces, an omitted name stays
+/// omitted: the caller's semantics decide).
+pub fn restore_placeholders(env: &mut serde_json::Map<String, Value>, stored: Option<&Value>) -> Result<(), AppError> {
+    let stored = stored.map(crate::services::apps::env_entries).unwrap_or_default();
+    for (name, value) in env.iter_mut() {
+        if let Some(p) = value.as_str().filter(|_| is_placeholder(value)).map(str::to_owned) {
+            *value = stored_value(name, &p, &stored)?;
+        }
+    }
+    Ok(())
+}
+
+/// [`restore_placeholders`] on the `env_vars` object of a tool's arguments
+/// (the tools call `restore_placeholders` / `restore_pairs` on what they
+/// read; this form is for the tests).
+#[cfg(test)]
+fn restore_args_env(args: &mut Value, stored: Option<&Value>) -> Result<(), AppError> {
+    match args.get_mut("env_vars") {
+        Some(Value::Object(env)) => restore_placeholders(env, stored),
+        _ => Ok(()),
+    }
+}
+
+/// [`restore_placeholders`] for `(name, value)` pairs a tool already read
+/// from its arguments.
+pub fn restore_pairs(pairs: &mut [(String, String)], stored: Option<&Value>) -> Result<(), AppError> {
+    let stored = stored.map(crate::services::apps::env_entries).unwrap_or_default();
+    for (name, value) in pairs.iter_mut() {
+        if value == HIDDEN || value == MASKED {
+            let v = stored_value(name, value, &stored)?;
+            *value = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -213,11 +298,47 @@ mod tests {
         assert_eq!(v["password_policy"], "x");
     }
 
+    /// A placeholder keeps the stored value, a new value
+    /// replaces it, an omitted name stays omitted, and a placeholder for a
+    /// name without a stored value is refused.
     #[test]
-    fn placeholders_are_not_written_back() {
-        let mut a = json!({"container_name": "x", "env_vars": {"DB_PASSWORD": HIDDEN, "NEW": "1"}});
-        strip_placeholders(&mut a);
-        assert!(a["env_vars"].get("DB_PASSWORD").is_none());
-        assert_eq!(a["env_vars"]["NEW"], "1");
+    fn a_placeholder_keeps_the_stored_value() {
+        let stored = json!({"DB_PASSWORD": "s3cret", "API_TOKEN": "t0k", "PORT": "80"});
+        let mut a = json!({"app_name": "x", "env_vars": {"DB_PASSWORD": HIDDEN, "API_TOKEN": "new", "MODE": "prod", "PORT": MASKED}});
+        restore_args_env(&mut a, Some(&stored)).unwrap();
+        assert_eq!(a["env_vars"], json!({"DB_PASSWORD": "s3cret", "API_TOKEN": "new", "MODE": "prod", "PORT": "80"}));
+        // Stored as pairs (MCP deploys before 1.29).
+        let pairs = json!([["DB_PASSWORD", "s3cret"], ["PORT", "80"]]);
+        let mut b = json!({"env_vars": {"DB_PASSWORD": HIDDEN}});
+        restore_args_env(&mut b, Some(&pairs)).unwrap();
+        assert_eq!(b["env_vars"]["DB_PASSWORD"], "s3cret");
+        // A placeholder for a name nothing stores: refused, with the name.
+        for stored in [Some(&stored), None] {
+            let mut c = json!({"env_vars": {"NEW_SECRET": HIDDEN}});
+            let e = restore_args_env(&mut c, stored).unwrap_err().to_string();
+            assert!(e.contains("NEW_SECRET") && e.contains("no stored value"), "{e}");
+        }
+        // A stored placeholder is not a value to keep.
+        let bad = json!({"X_TOKEN": HIDDEN});
+        assert!(restore_args_env(&mut json!({"env_vars": {"X_TOKEN": HIDDEN}}), Some(&bad)).is_err());
+        // Pairs read from the arguments.
+        let mut p = vec![("DB_PASSWORD".to_owned(), HIDDEN.to_owned()), ("PORT".to_owned(), "81".to_owned())];
+        restore_pairs(&mut p, Some(&stored)).unwrap();
+        assert_eq!(p, [("DB_PASSWORD".to_owned(), "s3cret".to_owned()), ("PORT".to_owned(), "81".to_owned())]);
+        let mut q = vec![("NEW".to_owned(), MASKED.to_owned())];
+        assert!(restore_pairs(&mut q, None).is_err());
+    }
+
+    /// A container record hides EVERY env value.
+    #[test]
+    fn a_container_record_masks_every_env_value() {
+        let mut c = json!({"name": "web", "env_vars": {"PORT": "80", "DB_PASSWORD": "s", "MODE": "x"}});
+        mask_container_env(&mut c);
+        assert_eq!(c["env_vars"], json!({"PORT": MASKED, "DB_PASSWORD": MASKED, "MODE": MASKED}));
+        let mut p = json!({"env_vars": [["PORT", "80"], ["A", 1]]});
+        mask_container_env(&mut p);
+        assert_eq!(p["env_vars"], json!([["PORT", MASKED], ["A", MASKED]]));
+        let r = container_result(&json!({"name": "web", "env_vars": {"PLAIN": "visible"}})).unwrap();
+        assert!(!r.content[0].text.contains("visible"), "{}", r.content[0].text);
     }
 }

@@ -391,7 +391,7 @@
 									<a href="/docker/credentials" class="text-primary hover:underline">Git credentials</a>.
 								</span>
 							</p>
-							<p>Your AI assistant can also deploy from Git (MCP tool <code>git_deploy</code>).</p>
+							<p>Your AI assistant can also connect an app's repository (MCP tool <code>git_setup_webhook</code>), deploy it (<code>git_deploy</code>) and show the deploy history (<code>git_deploy_status</code>).</p>
 						</Tabs.Content>
 					</Tabs.Root>
 				</Card.Content>

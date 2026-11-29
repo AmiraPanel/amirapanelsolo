@@ -12,11 +12,13 @@ pub mod db_client;
 pub mod db_users;
 pub mod git_build;
 pub mod deploy;
+pub mod deploy_binary;
 pub mod dns;
 pub mod docker;
 pub mod email;
 pub mod email_dns;
 pub mod files;
+pub mod git_deploy;
 pub mod info;
 pub mod infra;
 pub mod laravel;
@@ -69,6 +71,8 @@ fn tool_definitions(include_full: bool) -> Vec<ToolDef> {
     let mut tools = Vec::new();
     tools.extend(info::tool_definitions());
     tools.extend(deploy::tool_definitions());
+    // Binary deploys: in every edition since 1.30.2.
+    tools.extend(deploy_binary::tool_definitions());
     tools.extend(infra::tool_definitions());
     tools.extend(wordpress::tool_definitions());
     tools.extend(dns::tool_definitions());
@@ -82,6 +86,8 @@ fn tool_definitions(include_full: bool) -> Vec<ToolDef> {
     tools.extend(backups::tool_definitions());
     tools.extend(mail_admin::tool_definitions());
     tools.extend(ssh_keys::tool_definitions());
+    // Git deploys: in every edition since 1.30.2.
+    tools.extend(git_deploy::tool_definitions());
     tools.extend(laravel::tool_definitions());
     tools.extend(monitoring::tool_definitions());
     tools.extend(analytics::tool_definitions());
@@ -145,11 +151,11 @@ pub fn tool_required_feature(name: &str) -> Option<&'static str> {
             Some("email_marketing")
         }
 
-        // Git deploy tools → require "git_deploy" license
-        "git_setup_webhook" | "git_deploy" | "git_deploy_status" => Some("git_deploy"),
+        // The git deploy tools and deploy_binary are core (every edition,
+        // any license) since 1.30.2.
 
-        // Advanced deploy tools → require "advanced_deploy" license
-        "deploy_ecommerce" | "deploy_binary" => Some("advanced_deploy"),
+        // Store deploys → require "advanced_deploy" license (Solo Full)
+        "deploy_ecommerce" => Some("advanced_deploy"),
 
         // Advanced security tools → require "advanced_security" license
         // Security scanner
@@ -539,8 +545,8 @@ pub async fn dispatch_tool(
 
 /// [`dispatch_tool`] naming who is calling (`assistant`, `mcp`, `api_key`).
 /// Secret environment values are hidden from every result
-/// (`mcp::secret_output`), and a hidden placeholder sent back in an env
-/// update is dropped so the real value stays.
+/// (`mcp::secret_output`); a placeholder sent back in an env map keeps the
+/// stored value (each env tool, `secret_output::restore_placeholders`).
 pub async fn dispatch_tool_as(
     source: &str,
     name: &str,
@@ -560,10 +566,9 @@ pub async fn dispatch_tool_as(
     } else {
         user
     };
-    let mut args = args;
-    if matches!(name, "docker_update_env" | "update_app_env") {
-        crate::mcp::secret_output::strip_placeholders(&mut args);
-    }
+    // A placeholder in an env map ("keep the stored value") is resolved by
+    // each tool that takes one, where the stored env is known
+    // (secret_output::restore_placeholders).
     let mut result = dispatch_recorded(source, name, args, user, state).await;
     if let Ok(r) = result.as_mut() {
         crate::mcp::secret_output::redact_result(r);
@@ -649,6 +654,7 @@ async fn dispatch_unrecorded(
         "deploy_static" => deploy::deploy_static(args, user, state).await,
         "deploy_nodejs" => deploy::deploy_nodejs(args, user, state).await,
         "deploy_python" => deploy::deploy_python(args, user, state).await,
+        "deploy_binary" => deploy_binary::deploy_binary(args, user, state).await,
         "deploy_php" => deploy::deploy_php(args, user, state).await,
         "deploy_docker" => deploy::deploy_docker(args, user, state).await,
         "deploy_compose" => deploy::deploy_compose(args, user, state).await,
@@ -779,6 +785,10 @@ async fn dispatch_unrecorded(
         "upload_ssh_key" => ssh_keys::upload_ssh_key(args, user, state).await,
         "delete_ssh_key" => ssh_keys::delete_ssh_key(args, user, state).await,
 
+        // Git deploy tools
+        "git_setup_webhook" => git_deploy::git_setup_webhook(args, user, state).await,
+        "git_deploy" => git_deploy::git_deploy(args, user, state).await,
+        "git_deploy_status" => git_deploy::git_deploy_status(args, user, state).await,
 
         // Laravel tools
         "laravel_migrate" => laravel::laravel_migrate(args, user, state).await,
@@ -1057,9 +1067,26 @@ mod tests {
         for name in playbooks::TOOLS {
             assert!(listed.iter().any(|t| t.name == *name), "{name} must be in Community");
         }
-        assert!(!is_tool_within_license_limit("deploy_binary", &limits));
+        assert!(!is_tool_within_license_limit("deploy_ecommerce", &limits));
         assert!(!is_tool_within_license_limit("email_marketing_send_campaign", &limits));
         assert!(!is_tool_within_license_limit("no_such_tool", &limits));
+    }
+
+
+    /// The git deploy tools and deploy_binary are
+    /// Community tools in both builds; store deploys stay Solo Full.
+    #[test]
+    fn deploy_automation_tools_are_community_tools() {
+        let free = crate::services::license::free_limits();
+        let community: Vec<String> = community_tool_definitions().into_iter().map(|t| t.name).collect();
+        for name in ["git_deploy", "git_setup_webhook", "git_deploy_status", "deploy_binary"] {
+            assert!(community.iter().any(|n| n == name), "{name} must be in the Community tool set");
+            assert_eq!(tool_required_feature(name), None, "{name} must need no license feature");
+            assert!(is_tool_within_license_limit(name, &free), "{name} must be callable without a license");
+            assert!(is_tool_allowed(name, &free), "{name} must be allowed without a license");
+        }
+        assert!(!community.iter().any(|n| n == "deploy_ecommerce"), "deploy_ecommerce stays Solo Full");
+        assert_eq!(tool_required_feature("deploy_ecommerce"), Some("advanced_deploy"));
     }
 
 }

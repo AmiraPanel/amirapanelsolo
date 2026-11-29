@@ -57,24 +57,27 @@ if [[ -z "$MIRASERVE_BINARY" && "$NGINX_ONLY" != 1 ]]; then
     echo "       without it (installs then use Nginx)." >&2
     exit 1
 fi
-# The MiraServe this release ships (Solo 1.30: 0.1.5 — the proxy and
-# HTTP/2 work of 0.1.5, no crash on a file with an impossible date, the
-# writable-set report; Solo still writes the default unit and does not turn
-# the file cache on). Our own build of MiraServe 0.1.5 with
-# `cargo +1.95.0 build --release --locked --bin miraserve`; the source is
+# The MiraServe this release ships: 0.1.8. Compared with 0.1.5, `check --fs`
+# also reports a PHP socket the server cannot use (W033; the panel leaves that
+# site out of the configuration) and Landlock support it cannot confirm
+# (W035, a notice), and path values with white space at either end are
+# refused (E202; the panel never writes one). Solo still writes the default
+# unit and does not turn the file cache on. Our own build of MiraServe 0.1.8
+# with `cargo +1.95.0 build --release --locked --bin miraserve`; the source is
 # public: https://github.com/MiraServe/miraserve (Apache-2.0 OR MIT);
-# binaries and checksums: https://miraserve.org/dl/v0.1.5/.
+# binaries and checksums: https://miraserve.org/dl/v0.1.8/.
 # Another binary is refused unless AMIRA_MIRASERVE_ANY=1 (test builds only).
-MIRASERVE_EXPECTED_VERSION="0.1.5"
-MIRASERVE_EXPECTED_SHA256="2b8676c8e160022bdb83f8359421380f95ad09540899a14d52f5cc02ae9a68eb"
+MIRASERVE_EXPECTED_VERSION="0.1.8"
+MIRASERVE_EXPECTED_SHA256="61a7b288ba6a2eb2f0037e5b6cc9f1d7a936f1ee8b1d397d5570af4014c0935a"
 # MiraServe's licence texts and third-party notices travel with its binary
 # (we distribute it): they must lie next to the binary given to
-# --with-miraserve, with these checksums (https://miraserve.org/dl/v0.1.5/).
+# --with-miraserve, with these checksums (https://miraserve.org/dl/v0.1.8/;
+# the same files as in the MiraServe 0.1.8 source: vendor/h2/LICENSE is LICENSE-h2-MIT).
 MIRASERVE_NOTICES=(
     "LICENSE-APACHE:dfc2e6898debe049189e58e60e4c589b0fda58ea15ffc40f6c8f8ade9e6038e4"
     "LICENSE-MIT:4c46c2b4ad3f7a61862f7c6d1d8538802817fca54be01c3aed562d50ca0eacb2"
     "LICENSE-h2-MIT:b21623012e6c453d944b0342c515b631cfcbf30704c2621b291526b69c10724d"
-    "THIRD-PARTY-LICENSES.md:b6f27b9e3a8e81fa952d49b70e59add86189021e9dcc33e81afb8859961de28d"
+    "THIRD-PARTY-LICENSES.md:2b2d6d6e00b8b52cef8c709e87b380501b4d06e2a9461e80187c3ca47a9b01b4"
 )
 MIRASERVE_SOURCE_URL="https://github.com/MiraServe/miraserve"
 MIRASERVE_DOWNLOAD_URL="https://miraserve.org/dl/v${MIRASERVE_EXPECTED_VERSION}/"

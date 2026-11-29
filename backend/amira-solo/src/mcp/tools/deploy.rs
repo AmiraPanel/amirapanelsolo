@@ -1412,6 +1412,8 @@ pub async fn deploy_nodejs(
     .bind(&app_name)
     .fetch_optional(&state.db)
     .await?;
+    // A placeholder keeps the stored value.
+    crate::mcp::secret_output::restore_pairs(&mut env_vars, existing_app.as_ref().and_then(|a| a.env_vars.as_ref()))?;
 
     let port = reserve_app_port(
         &state.db,
@@ -1609,6 +1611,8 @@ pub async fn deploy_python(
             env_pairs.push((k.clone(), v.as_str().unwrap_or_default().to_owned()));
         }
     }
+    // A placeholder keeps the stored value.
+    crate::mcp::secret_output::restore_pairs(&mut env_pairs, existing_app.as_ref().and_then(|a| a.env_vars.as_ref()))?;
 
     let env_pairs = if let Some(ref app) = existing_app {
         let mut existing: Vec<(String, String)> = app
@@ -1994,6 +1998,9 @@ pub async fn deploy_php(
 
             // Validate and quote values before writing the dotenv file as the tenant.
             if let Some(env_obj) = args.get("env_vars").and_then(|v| v.as_object()) {
+                // The .env file is written new: nothing stored to keep, so a
+                // placeholder is refused.
+                crate::mcp::secret_output::restore_placeholders(&mut env_obj.clone(), None)?;
                 let mut env_lines = Vec::new();
                 for (k, v) in env_obj {
                     validate_env_var_name(k)?;
@@ -2148,6 +2155,9 @@ async fn deploy_docker_run(
     // Environment variables — validate keys and build -e flags.
     let mut env_flags = Vec::new();
     if let Some(env_obj) = args.get("env_vars").and_then(|v| v.as_object()) {
+        // The panel stores no env for these containers: a placeholder has
+        // nothing to keep and is refused.
+        crate::mcp::secret_output::restore_placeholders(&mut env_obj.clone(), None)?;
         for (k, v) in env_obj {
             validate_env_var_name(k)?;
             env_flags.push("-e".to_owned());

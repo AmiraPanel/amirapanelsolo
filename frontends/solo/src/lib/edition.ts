@@ -60,7 +60,7 @@ export function isFullOnlyPath(pathname: string): boolean {
 
 /** What Solo Full adds, for the upgrade page. */
 export const FULL_FEATURES = [
-	{ title: 'AI automation', detail: 'MCP tools that deploy binaries and stores, run git deploys, configure the WAF and bot protection, and run malware and rootkit scans for you.' },
+	{ title: 'AI automation', detail: 'MCP tools that deploy stores (e-commerce), configure the WAF and bot protection, and run malware and rootkit scans for you.' },
 	{ title: 'Email marketing', detail: 'Lists, templates, campaigns and reports from your own server.' },
 	{ title: 'Remote backups', detail: 'Copy backups to S3, Backblaze B2, Google Cloud Storage, Google Drive or SFTP.' },
 	{ title: 'Email IP pool', detail: 'Send from several IPs with RBL monitoring, automatic failover and warm-up.' },

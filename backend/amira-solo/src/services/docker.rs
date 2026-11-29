@@ -2062,7 +2062,7 @@ pub async fn rebuild_container(
         return get_container(db, id, account_id).await;
     }
 
-    recreate(db, &container, false).await
+    recreate(db, &container, false, FolderOwners::Keep).await
 }
 
 /// A container created before its host
@@ -2073,9 +2073,17 @@ pub async fn rebuild_container(
 /// folders and named volumes stays; what it kept only inside the container
 /// does not (as with Rebuild). When that fails, the owner is told to rebuild
 /// (409, on every surface).
+///
+/// It runs as the account's user afterwards. When the old one
+/// ran as another user (root, or the image's own user), the files it wrote
+/// into its host folders are handed to the account before the new one
+/// starts ([`hand_over_host_folders`]); otherwise a database it wrote as
+/// root cannot be written any more ("attempt to write a readonly database").
 pub async fn convert_legacy_container(db: &PgPool, container: &DockerContainer) -> Result<DockerContainer, AppError> {
     tracing::info!(container = %container.name, "a container created before pinning: recreated pinned from its stored definition (same image, no pull)");
-    match recreate(db, container, true).await {
+    // Asked before the old container is removed.
+    let ran_as = config_user(&docker_container_name(&container.name, container.account_id)).await;
+    match recreate(db, container, true, FolderOwners::Converted(ran_as.as_deref())).await {
         Ok(c) if c.status.as_deref() == Some("running") => Ok(c),
         Ok(_) => Err(AppError::Conflict(conversion_failed_text("it did not start"))),
         Err(e) => Err(AppError::Conflict(conversion_failed_text(&e.to_string()))),
@@ -2086,7 +2094,7 @@ pub async fn convert_legacy_container(db: &PgPool, container: &DockerContainer) 
 /// is created again, pinned, from its stored settings; the answer when that
 /// fails says so, not "created before pinning".
 async fn recreate_gone(db: &PgPool, container: &DockerContainer) -> Result<DockerContainer, AppError> {
-    match recreate(db, container, true).await {
+    match recreate(db, container, true, FolderOwners::Keep).await {
         Ok(c) if c.status.as_deref() == Some("running") => Ok(c),
         Ok(_) => Err(AppError::Conflict(gone_text("it did not start"))),
         Err(e) => Err(AppError::Conflict(gone_text(&e.to_string()))),
@@ -2147,9 +2155,198 @@ pub fn conversion_failed_text(why: &str) -> String {
     format!("{LEGACY_REBUILD_TEXT} (The panel tried to convert it itself and could not: {why}.)")
 }
 
+/// What a recreate does about the owners of the files in the host folders.
+#[derive(Clone, Copy)]
+enum FolderOwners<'a> {
+    /// Nothing (Rebuild, a container created again after it was gone).
+    Keep,
+    /// The conversion of a container created before pinning, with the
+    /// `.Config.User` it ran as (`None`: it could not be asked).
+    Converted(Option<&'a str>),
+}
+
+/// The user a container runs as (`docker inspect`'s `.Config.User`; empty:
+/// the image's own user, root unless the image says otherwise). `None`:
+/// unknown.
+async fn config_user(docker_name: &str) -> Option<String> {
+    let out = crate::sudo::Sudo::new()
+        .args([DOCKER_GUARD, "inspect", "-f", "{{.Config.User}}", docker_name])
+        .output()
+        .await
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Whether a `.Config.User` value is the account's uid (with any group:
+/// the files it wrote are the account's). A name or another number is not.
+/// Pure.
+fn ran_as_account(user: &str, uid: u32) -> bool {
+    user.split(':').next().is_some_and(|u| u == uid.to_string())
+}
+
+/// One folder in the answer of `docker-guard.sh handover`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HandedFolder {
+    /// `done changed=…`, `incomplete-cap …`, `refused: …`.
+    result: String,
+    source: String,
+}
+
+impl HandedFolder {
+    fn done(&self) -> bool {
+        self.result.starts_with("done ")
+    }
+
+    /// A count of the result (`changed`, `hardlinks`, `otherfs`, `other`).
+    fn count(&self, what: &str) -> u64 {
+        self.result
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(what).and_then(|r| r.strip_prefix('=')))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+/// The folders and the record file of `docker-guard.sh handover`. Pure.
+fn parse_handover(stdout: &str) -> (Vec<HandedFolder>, Option<String>) {
+    let mut folders = Vec::new();
+    let mut record = None;
+    for line in stdout.lines() {
+        let mut it = line.splitn(3, '\t');
+        match (it.next(), it.next(), it.next()) {
+            (Some("folder"), Some(result), Some(source)) => folders.push(HandedFolder { result: result.to_owned(), source: source.to_owned() }),
+            (Some("record"), Some(file), None) => record = Some(file.to_owned()),
+            _ => {}
+        }
+    }
+    (folders, record)
+}
+
+/// The administrator's alert after a handover (or when there was none to
+/// make). `None` = complete. Pure.
+fn handover_alert(name: &str, docker_name: &str, ran_as: Option<&str>, folders: &[HandedFolder], record: Option<&str>, complete: bool) -> String {
+    let who = match ran_as {
+        Some("") => "the image's own user (root unless the image says otherwise)".to_owned(),
+        Some(u) => format!("user {u}"),
+        None => "a user the panel could not read".to_owned(),
+    };
+    let places: Vec<&str> = folders.iter().map(|f| f.source.as_str()).collect();
+    let places = if places.is_empty() { "its host folders".to_owned() } else { places.join(", ") };
+    let changed: u64 = folders.iter().map(|f| f.count("changed")).sum();
+    let hardlinks: u64 = folders.iter().map(|f| f.count("hardlinks")).sum();
+    let otherfs: u64 = folders.iter().map(|f| f.count("otherfs")).sum();
+    let mut left = Vec::new();
+    if hardlinks > 0 {
+        left.push(format!("{hardlinks} hard-linked file(s)"));
+    }
+    if otherfs > 0 {
+        left.push(format!("{otherfs} folder(s) on another filesystem"));
+    }
+    let other: u64 = folders.iter().map(|f| f.count("other")).sum();
+    if other > 0 {
+        left.push(format!("{other} link(s) or special file(s)"));
+    }
+    let deep: u64 = folders.iter().map(|f| f.count("deep")).sum();
+    if deep > 0 {
+        left.push(format!("{deep} entr(ies) nested too deep or with too long a path"));
+    }
+    let failed: u64 = folders.iter().map(|f| f.count("failed")).sum();
+    if failed > 0 {
+        left.push(format!("{failed} entr(ies) whose owner could not be changed"));
+    }
+    let left = if left.is_empty() { String::new() } else { format!(" Left as they were (owned by another user): {}.", left.join(", ")) };
+    let record = record.map_or_else(String::new, |r| format!(" The previous owners are listed in {r} (readable by root only)."));
+    let command = format!("sudo /usr/local/lib/amira-solo/docker-guard.sh handover {docker_name} --all");
+    if complete {
+        format!(
+            "Container {name} was created before Amira Solo pinned its host folders and ran as {who}; it was converted and now runs as the account's user. {changed} file(s) and folder(s) in {places} that the account did not own now belong to the account.{left}{record}"
+        )
+    } else {
+        let why: Vec<String> = folders.iter().filter(|f| !f.done()).map(|f| format!("{}: {}", f.source, f.result)).collect();
+        let why = if ran_as.is_none() {
+            "the panel could not read which user it ran as, so nothing was changed".to_owned()
+        } else if why.is_empty() {
+            "the panel could not run the handover".to_owned()
+        } else {
+            why.join("; ")
+        };
+        format!(
+            "Container {name} was created before Amira Solo pinned its host folders and ran as {who}; it was converted and now runs as the account's user, but the files it wrote in {places} could not all be given to the account ({why}). It may fail to write its data. As root, run: {command} — then restart the container.{left}{record}"
+        )
+    }
+}
+
+/// After the conversion's create and before its start, the
+/// files the old container left in its host folders that the account does
+/// not own become the account's (`docker-guard.sh handover`: the pinned
+/// folders only, by descriptor, no link followed, one filesystem, no
+/// hard-linked file, bounded). Logged, and one alert for the administrator
+/// naming the container and the folders, with the command to finish it
+/// when it is not complete. Never fails the conversion.
+/// How long the panel waits for `docker-guard.sh handover`: longer than the
+/// helper's own deadline for the whole call (`HANDOVER_SECS`, which ends
+/// every walk and still prints what was done), so the answer always
+/// arrives; a test compares the two.
+const HANDOVER_WAIT_SECS: u64 = 300;
+
+async fn hand_over_host_folders(db: &PgPool, container: &DockerContainer, docker_name: &str, ran_as: Option<&str>) {
+    let (folders, record, complete) = if ran_as.is_none() {
+        tracing::warn!(container = %container.name, "converted: the user the old container ran as could not be read; its host folders were not handed to the account");
+        (Vec::new(), None, false)
+    } else {
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(HANDOVER_WAIT_SECS),
+            crate::sudo::Sudo::new().args([DOCKER_GUARD, "handover", docker_name]).output(),
+        )
+        .await;
+        match out {
+            Ok(Ok(o)) => {
+                let (folders, record) = parse_handover(&String::from_utf8_lossy(&o.stdout));
+                let complete = o.status.success() && !folders.is_empty() && folders.iter().all(HandedFolder::done);
+                if !o.status.success() && folders.is_empty() {
+                    tracing::warn!(container = %container.name, error = %String::from_utf8_lossy(&o.stderr).trim(), "converted: its host folders could not be handed to the account");
+                }
+                (folders, record, complete)
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(container = %container.name, error = %e, "converted: the handover of its host folders could not be run");
+                (Vec::new(), None, false)
+            }
+            Err(_) => {
+                tracing::warn!(container = %container.name, "converted: the handover of its host folders did not answer within {HANDOVER_WAIT_SECS} s");
+                // Not "nothing changed": the helper may still be at work.
+                let unknown = HandedFolder {
+                    result: format!("no answer within {HANDOVER_WAIT_SECS} s; the helper may still have changed owners: see the records in /var/lib/amira-solo/handover/"),
+                    source: "its host folders".to_owned(),
+                };
+                (vec![unknown], None, false)
+            }
+        }
+    };
+    let changed: u64 = folders.iter().map(|f| f.count("changed")).sum();
+    tracing::info!(container = %container.name, changed, complete, record = record.as_deref().unwrap_or(""), "converted: files in its host folders handed to the account");
+    let message = handover_alert(&container.name, docker_name, ran_as, &folders, record.as_deref(), complete);
+    let meta = serde_json::json!({
+        "container": container.name,
+        "account_id": container.account_id,
+        "ran_as": ran_as,
+        "folders": folders.iter().map(|f| serde_json::json!({ "source": f.source, "result": f.result })).collect::<Vec<_>>(),
+        "record": record,
+        "complete": complete,
+    });
+    if let Err(e) = sqlx::query("INSERT INTO alerts (alert_type, severity, message, metadata) VALUES ('docker', 'warning', $1, $2)")
+        .bind(&message)
+        .bind(&meta)
+        .execute(db)
+        .await
+    {
+        tracing::error!(container = %container.name, error = %e, "the handover alert could not be recorded");
+    }
+}
+
 /// Recreate `container` from its database row and start it (Rebuild of an
 /// image container; the conversion of a legacy one with `no_pull`).
-async fn recreate(db: &PgPool, container: &DockerContainer, no_pull: bool) -> Result<DockerContainer, AppError> {
+async fn recreate(db: &PgPool, container: &DockerContainer, no_pull: bool, owners: FolderOwners<'_>) -> Result<DockerContainer, AppError> {
     let (id, account_id) = (container.id, container.account_id);
     // Get system user for volume validation.
     let account =
@@ -2287,6 +2484,14 @@ async fn recreate(db: &PgPool, container: &DockerContainer, no_pull: bool) -> Re
     .await
     {
         tracing::error!(error = %e, "Failed to update container_id during rebuild");
+    }
+
+    // A converted container that ran as another user: its files in the
+    // host folders become the account's before it starts.
+    if let (FolderOwners::Converted(ran_as), Some((uid, _))) = (owners, identity) {
+        if container_has_bind_mounts(container) && !ran_as.is_some_and(|u| ran_as_account(u, uid)) {
+            hand_over_host_folders(db, container, &docker_name, ran_as).await;
+        }
     }
 
     // Start the rebuilt container (re-check the mounts one last time).
@@ -3812,6 +4017,72 @@ mod build_text_tests {
 
 #[cfg(test)]
 mod tests {
+    /// Which old users get their files handed over, how the helper's
+    /// answer is read, and what the administrator is told.
+    #[test]
+    fn a_converted_container_hands_its_files_to_the_account() {
+        use super::{handover_alert, parse_handover, ran_as_account};
+        assert!(ran_as_account("5001", 5001) && ran_as_account("5001:5002", 5001) && ran_as_account("5001:0", 5001));
+        for other in ["", "0", "root", "0:0", "1000:1000", "50011", "app"] {
+            assert!(!ran_as_account(other, 5001), "{other:?} is not the account");
+        }
+        let out = "folder\tdone changed=7 entries=9 hardlinks=1 otherfs=0 other=1\t/home/usr_a/app/data\n\
+                   folder\tincomplete-cap changed=3 entries=100001 hardlinks=0 otherfs=1 other=0\t/home/usr_a/app/my files\n\
+                   record\t/var/lib/amira-solo/handover/amira_app_0a1b2c3d-20261128T120000Z-1.tsv\n";
+        let (folders, record) = parse_handover(out);
+        assert_eq!(folders.len(), 2);
+        assert!(folders[0].done() && !folders[1].done());
+        assert_eq!((folders[0].count("changed"), folders[0].count("hardlinks"), folders[1].count("otherfs")), (7, 1, 1));
+        assert_eq!(folders[1].source, "/home/usr_a/app/my files");
+        assert_eq!(record.as_deref(), Some("/var/lib/amira-solo/handover/amira_app_0a1b2c3d-20261128T120000Z-1.tsv"));
+        let done = handover_alert("app", "amira_app_0a1b2c3d", Some(""), &folders[..1], record.as_deref(), true);
+        assert!(done.contains("Container app ") && done.contains("the image's own user") && done.contains("7 file(s)") && done.contains("/home/usr_a/app/data"), "{done}");
+        assert!(done.contains("1 hard-linked file(s)") && done.contains("readable by root only") && !done.contains("sudo "), "{done}");
+        let partial = handover_alert("app", "amira_app_0a1b2c3d", Some("0"), &folders, record.as_deref(), false);
+        assert!(partial.contains("sudo /usr/local/lib/amira-solo/docker-guard.sh handover amira_app_0a1b2c3d --all") && partial.contains("incomplete-cap"), "{partial}");
+        assert!(partial.contains("user 0") && partial.contains("then restart the container"), "{partial}");
+        let unknown = handover_alert("app", "amira_app_0a1b2c3d", None, &[], None, false);
+        assert!(unknown.contains("could not read which user") && unknown.contains("--all"), "{unknown}");
+        // The conversion asks the old user before removing it, and hands
+        // over between create and start.
+        let src = include_str!("docker.rs");
+        let conv = &src[src.find("pub async fn convert_legacy_container(").unwrap()..];
+        assert!(conv.find("config_user(").unwrap() < conv.find("recreate(").unwrap());
+        let body = &src[src.find("async fn recreate(db: &PgPool").unwrap()..];
+        let hand = body.find("hand_over_host_folders(db, container").unwrap();
+        assert!(body.find("run_container_spec(").unwrap() < hand && hand < body.find("\"start\", &docker_name").unwrap());
+    }
+
+    /// The panel waits longer for the handover than the helper's own
+    /// deadline for the whole call plus its last folder's backstop, so the
+    /// helper's real result always arrives.
+    #[test]
+    fn the_panel_outwaits_the_handover_helper() {
+        let helper = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../installer/solo/lib/sudoers.sh")).unwrap();
+        let secs: u64 = helper.lines().find_map(|l| l.strip_prefix("HANDOVER_SECS=")).unwrap().trim().parse().unwrap();
+        let body = &helper[helper.find("handover_container() {").unwrap()..];
+        assert!(body.contains("timeout -k 5 $(( left + 10 ))"), "the per-folder backstop");
+        assert!(secs + 10 + 5 + 30 <= super::HANDOVER_WAIT_SECS, "helper {secs} s, panel {} s", super::HANDOVER_WAIT_SECS);
+    }
+
+    /// The counts of what was left are named; a missing answer is never
+    /// reported as "nothing changed".
+    #[test]
+    fn the_handover_alert_names_what_was_left_and_a_missing_answer() {
+        use super::{handover_alert, parse_handover, HandedFolder};
+        let out = "folder\tincomplete-deadline changed=40 entries=41 hardlinks=0 otherfs=0 other=2 deep=1 failed=3\t/home/usr_a/app/data\n\
+                   folder\tincomplete-deadline not started\t/home/usr_a/app/logs\n";
+        let (folders, record) = parse_handover(out);
+        assert_eq!(folders.len(), 2);
+        assert!(record.is_none() && !folders[0].done() && !folders[1].done());
+        let msg = handover_alert("app", "amira_app_0a1b2c3d", Some("0"), &folders, None, false);
+        assert!(msg.contains("2 link(s) or special file(s)") && msg.contains("1 entr(ies) nested too deep") && msg.contains("3 entr(ies) whose owner could not be changed"), "{msg}");
+        assert!(msg.contains("/home/usr_a/app/logs: incomplete-deadline not started"), "{msg}");
+        let none = HandedFolder { result: "no answer within 300 s; the helper may still have changed owners: see the records in /var/lib/amira-solo/handover/".to_owned(), source: "its host folders".to_owned() };
+        let msg = handover_alert("app", "amira_app_0a1b2c3d", Some("0"), &[none], None, false);
+        assert!(msg.contains("may still have changed owners") && !msg.contains("nothing was changed"), "{msg}");
+    }
+
     /// The helper's refusal of an unpinned
     /// container becomes what to do; other failures are left alone.
     #[test]

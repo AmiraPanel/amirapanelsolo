@@ -3944,6 +3944,64 @@ mod tests {
         assert!(!accepted.iter().any(|c| c == "W003"), "Landlock is on: W003 is not accepted");
     }
 
+    /// MiraServe 0.1.8: W035 (the checking process could not confirm
+    /// Landlock) is a warning the panel accepts; W033 (one site's PHP
+    /// socket) is never accepted: the applier leaves that site out
+    /// (amira_miraserve::apply::PER_SITE_WARNINGS); W034 needs
+    /// MiraServe's trusted-paths option, which the panel never passes (the
+    /// test below looks for the flag in this file and the installer's).
+    #[test]
+    fn the_warnings_of_miraserve_0_1_8_are_known() {
+        let server = server_model(&rt(), &[]);
+        assert!(server.sandbox.landlock);
+        let accepted = accepted_warnings(&server);
+        assert!(accepted.iter().any(|c| c == "W035"), "{accepted:?}");
+        for code in ["W033", "W034"] {
+            assert!(!accepted.iter().any(|c| c == code), "{code} must not be accepted");
+        }
+        assert!(amira_miraserve::apply::PER_SITE_WARNINGS.contains(&"W033"));
+        let flag = concat!("--trusted", "-paths");
+        assert!(!include_str!("miraserve.rs").contains(flag) && !include_str!("../../../../../installer/solo/lib/miraserve.sh").contains(flag));
+    }
+
+    /// MiraServe 0.1.8 refuses a path value with white space at either end
+    /// (E202). The panel never writes one: document roots with white space
+    /// are refused where they are entered (validate_docroot_safe), and no
+    /// path value of a generated configuration starts or ends with white space.
+    #[test]
+    fn a_generated_configuration_never_has_a_padded_path_value() {
+        for padded in [" /home/usr_a/public_html/a.example", "/home/usr_a/public_html/a.example ", "/home/usr_a/public_html/a.example\t", "\u{a0}/home/usr_a"] {
+            assert!(crate::services::nginx::validate_docroot_safe(padded).is_err(), "{padded:?}");
+        }
+        let mut wp = php("b.example");
+        wp.wordpress = true;
+        wp.cert = Some("/var/lib/amira-solo-certs/b.example/fullchain.pem".into());
+        wp.key = Some("/var/lib/amira-solo-certs/b.example/privkey.pem".into());
+        let mut plain = php("a.example");
+        plain.error_pages.insert(404, "errors/404.html".into());
+        let app = StoredSite { kind: StoredKind::Proxy { port: 13501 }, ..php("app.example") };
+        let mut gone = php("gone.example");
+        gone.suspended = true;
+        let text = kdl(&State { sites: vec![plain, wp, app, gone], ..State::default() });
+        let path_nodes = ["root", "owner-dir", "fastcgi-pass", "read-tree", "socket-tree", "cert", "key", "acme-webroot", "basic-auth", "users-file", "error-pages", "allow-docroot"];
+        let mut checked = 0;
+        for line in text.lines() {
+            let l = line.trim_start();
+            let Some(node) = l.split_whitespace().next() else { continue };
+            if !path_nodes.contains(&node) {
+                continue;
+            }
+            // Every quoted value on the line (paths are written as plain KDL strings).
+            for (i, part) in l.split('"').enumerate() {
+                if i % 2 == 1 {
+                    checked += 1;
+                    assert_eq!(part.trim(), part, "a padded value in {line:?}");
+                }
+            }
+        }
+        assert!(checked >= 8, "the configuration has path values to check ({checked})\n{text}");
+    }
+
     #[test]
     fn a_rejected_site_fails_the_call_that_changed_it() {
         *REJECTED.write().unwrap() = vec!["site b.example: E301: site.tls.key '/x/privkey.pem' is missing or unreadable: Permission denied".to_owned()];

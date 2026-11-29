@@ -198,7 +198,9 @@ solo_docker_guard_script() {
 #   rmi-account <8 hex>              (a deleted account's amira_<id8>/* and amira-mcp-<id8>-* images)
 #   update --memory=<n>m --memory-swap=<n>m --cpus=<x> <amira_*>
 #   volume rm <amira_*|amira-vol-*>  volume ls --quiet --filter=name=<prefix>
-#   inspect -f {{.State.Running}}|{{.State.Status}} <amira_*>
+#   inspect -f {{.State.Running}}|{{.State.Status}}|{{.Config.User}} <amira_*>
+#   handover <amira_*> [--all]       (its pinned host folders' objects the account
+#                                    does not own become the account's)
 #   logs --tail <n> <amira_*>        stats --no-stream --format {{json .}} <amira_*>
 #   pull <image reference>
 #   build -t <amira_built_amira_*:tag> -f <file> <context>   (/tmp/amira-docker-build-*)
@@ -433,6 +435,115 @@ bind_sources() { # <name>
         return 0
     fi
     "$DOCKER" inspect -f '{{range .Mounts}}{{if eq .Type "bind"}}{{println .Source}}{{end}}{{end}}' "$1"
+}
+
+# A container created before pinning that ran as another user
+# than its account (root, or the image's own user) wrote files the account
+# does not own into its host folders; converted, it runs as the account and
+# cannot write them (seen: SQLite "attempt to write a readonly database").
+# After the conversion's create, the panel hands them to the account: for
+# each pinned host folder in the container's record, bind-pin.py handover
+# (the pin's descriptor walk from the home, the pinned object only, never
+# the home itself; below it fchown by descriptor, no link followed, one
+# filesystem, hard-linked files and anything that is not a folder or a
+# regular file left as it is). One deadline for the whole call
+# (HANDOVER_SECS, shorter than the panel's wait for this helper), each
+# folder getting what is left of it, and at most HANDOVER_MAX entries per
+# folder (--all, for an administrator at a root shell: HANDOVER_ALL_MAX
+# and HANDOVER_ALL_SECS). The record of pins is read under its lock, which
+# is released before the walk: each folder is checked against the pinned
+# object itself. The changed entries and their previous owners go to a
+# root-only record in HANDOVER_DIR (the newest HANDOVER_KEEP per container
+# are kept; one with no entry is removed). Prints `folder<TAB><result><TAB>
+# <source>` per folder (also for one the deadline left untouched) and
+# `record<TAB><file>`; exit 0 when every folder is done, 2 when not.
+HANDOVER_DIR=/var/lib/amira-solo/handover
+HANDOVER_SECS=240
+HANDOVER_MAX=100000
+HANDOVER_ALL_SECS=3000
+HANDOVER_ALL_MAX=5000000
+HANDOVER_KEEP=5
+# The panel's own user (the panel never asks for --all).
+HANDOVER_PANEL_USER=amira
+# The records of <name> other than the newest HANDOVER_KEEP are removed.
+prune_handover_records() { # <name> [<record to keep>]
+    local f base keep=() i
+    for f in "$HANDOVER_DIR/$1-"*.tsv; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        [ "$f" != "${2:-}" ] || continue
+        base="${f#"$HANDOVER_DIR/$1-"}"
+        [[ "$base" =~ ^[0-9]{8}T[0-9]{6}Z-[0-9]+\.tsv$ ]] || continue
+        keep+=("$f")
+    done
+    # The record just written is always kept and counts as one of them.
+    local k="$HANDOVER_KEEP"
+    [ -z "${2:-}" ] || [ ! -e "$2" ] || k=$(( k - 1 ))
+    [ "${#keep[@]}" -gt "$k" ] || return 0
+    mapfile -t keep < <(printf '%s\n' "${keep[@]}" | sort)
+    for (( i = 0; i < ${#keep[@]} - k; i++ )); do
+        rm -f -- "${keep[$i]}"
+    done
+}
+handover_container() { # <name> [--all]
+    local name="$1" max="$HANDOVER_MAX" secs="$HANDOVER_SECS" rec tenant pwline r_uid r_gid r_home key kind devino psrc out rc list status=0 end left line rest lines=()
+    if [ "${2:-}" = --all ]; then
+        # For an administrator only: never on the panel's behalf.
+        [ "${SUDO_USER:-}" != "$HANDOVER_PANEL_USER" ] || die "handover --all is run by an administrator as root, not by the panel"
+        max="$HANDOVER_ALL_MAX"; secs="$HANDOVER_ALL_SECS"
+    fi
+    if [ "$DRYRUN" = 1 ]; then
+        printf 'HANDOVER %s %s %s\n' "$name" "$max" "$secs"
+        exit 0
+    fi
+    end=$(( $(date +%s) + secs ))
+    rec="$CBINDS_BASE/$name/record"
+    [ -f "$rec" ] && [ ! -L "$rec" ] || die "$name has no pinned host folders"
+    tenant="$(head -n 1 -- "$rec" | awk -F'\t' '$1 == "tenant" {print $2}')"
+    [[ "$tenant" =~ ^[a-z][a-z0-9_]{2,31}$ ]] || die "the pin record of $name names no tenant"
+    pwline="$(getent passwd "$tenant")" || die "no such system user: $tenant"
+    IFS=: read -r _ _ r_uid r_gid _ r_home _ <<<"$pwline"
+    [[ "$r_uid" =~ ^[0-9]+$ ]] && [ "$r_uid" -ge 5001 ] && [ "$r_uid" -le 65533 ] || die "$tenant is not a hosting account"
+    [[ "$r_gid" =~ ^[0-9]+$ ]] && [ "$r_gid" -ge 1 ] || die "$tenant has no group"
+    [ "$(realpath -e -- "$r_home" 2>/dev/null)" = "$r_home" ] || die "the home of $tenant is not canonical"
+    # The record, read whole while no re-pin writes it; the lock is not
+    # held during the walk.
+    exec 9>"$CBINDS_BASE/$name/.record.lock"
+    flock -w 60 9 || die "the pin record of $name is busy; try again"
+    mapfile -t lines < "$rec" || die "the pin record of $name could not be read"
+    exec 9>&-
+    install -d -o root -g root -m 0700 "$HANDOVER_DIR" || die "cannot make $HANDOVER_DIR"
+    list="$HANDOVER_DIR/$name-$(date -u +%Y%m%dT%H%M%SZ)-$$.tsv"
+    for line in "${lines[@]}"; do
+        # <key> TAB <kind> TAB <dev:ino> TAB <source> (split in the shell:
+        # nothing here depends on a temporary file).
+        key="${line%%$'\t'*}"; rest="${line#*$'\t'}"
+        kind="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
+        devino="${rest%%$'\t'*}"; psrc="${rest#*$'\t'}"
+        [[ "$key" =~ ^[0-9a-f]{16}$ ]] || continue
+        left=$(( end - $(date +%s) ))
+        if [ "$left" -le 0 ]; then
+            printf 'folder\tincomplete-deadline not started\t%s\n' "$psrc"
+            status=2
+            continue
+        fi
+        rc=0
+        # The walk ends itself at its deadline; `timeout` is the backstop.
+        out="$(timeout -k 5 $(( left + 10 )) python3 -I "$BIND_PIN_PY" handover "$psrc" "$r_home" "$r_uid" "$r_gid" "$devino" "$list" "$max" "$left" 2>&1)" || rc=$?
+        out="${out//$'\n'/ }"
+        out="${out//$'\t'/ }"
+        case "$rc" in
+            0) printf 'folder\t%s\t%s\n' "$out" "$psrc" ;;
+            2) printf 'folder\t%s\t%s\n' "$out" "$psrc"; status=2 ;;
+            124|137) printf 'folder\tincomplete-deadline stopped %s\t%s\n' "$out" "$psrc"; status=2 ;;
+            *) printf 'folder\trefused: %s\t%s\n' "$out" "$psrc"; status=2 ;;
+        esac
+    done
+    if [ -f "$list" ] && [ ! -s "$list" ]; then
+        rm -f -- "$list"
+    fi
+    [ ! -e "$list" ] || printf 'record\t%s\n' "$list"
+    prune_handover_records "$name" "$list"
+    exit "$status"
 }
 
 # Pin every host folder of <name> again; refuse an unpinned one.
@@ -771,10 +882,15 @@ case "$1" in
             *) die "volume verb not allowed" ;;
         esac
         ;;
+    handover)
+        { [ "$#" -eq 2 ] || { [ "$#" -eq 3 ] && [ "$3" = --all ]; }; } || die "usage: handover <container> [--all]"
+        container "$2"
+        handover_container "$2" "${3:-}"
+        ;;
     inspect)
         [ "$#" -eq 4 ] && [ "$2" = -f ] || die "usage: inspect -f <format> <container>"
         case "$3" in
-            '{{.State.Running}}'|'{{.State.Status}}') ;;
+            '{{.State.Running}}'|'{{.State.Status}}'|'{{.Config.User}}') ;;
             *) die "inspect format not allowed" ;;
         esac
         container "$4"
@@ -3664,6 +3780,9 @@ ACCOUNT_USER_EOF
 #   bind-pin.py expect <target>                           -> "<maj:min> <root>"
 #   bind-pin.py unpin <target>
 #   bind-pin.py close <target>     (nothing mounted, placeholder mode 0)
+#   bind-pin.py handover <source> <home> <uid> <gid> <dev:ino> <record> <max entries> <seconds>
+#                                  (the source's objects the account does not own
+#                                  become its own; docker-guard.sh handover)
 #
 # A pin <target> (a staging path in a root-only folder) is in one state:
 #
@@ -3698,7 +3817,7 @@ ACCOUNT_USER_EOF
 # Exit 3 = refused.
 amira_bind_pin_py() {
     cat <<'BIND_PIN_EOF'
-import fcntl, os, stat, subprocess, sys
+import fcntl, os, stat, subprocess, sys, time
 
 # Every path is bytes underneath (a folder name may hold an invalid UTF-8
 # byte, and mountinfo is read for every pin of the host): text with
@@ -3882,6 +4001,323 @@ def do_pin(src, home, target, dry):
     print(f"{kind} {devino}")
     os.close(lk)
 
+def in_user_namespace():
+    """Inside a user namespace (a test harness), not the host's root."""
+    try:
+        return open("/proc/self/uid_map").read().split() != ["0", "0", "4294967295"]
+    except OSError:
+        return False
+
+def record_line(tag, path):
+    """One line of the handover record: <tag> TAB <path>, the path as bytes
+    with backslash, tab, CR and newline escaped."""
+    b = os.fsencode(path)
+    for a, r in ((b"\\", b"\\\\"), (b"\t", b"\\t"), (b"\r", b"\\r"), (b"\n", b"\\n")):
+        b = b.replace(a, r)
+    return tag.encode() + b"\t" + b + b"\n"
+
+class Stop(Exception):
+    pass
+
+def mnt_id(fd):
+    """The id of the mount <fd> is on (/proc/self/fdinfo), or None."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+# Limits of one handover walk.
+HANDOVER_MAX_DEPTH = 256
+# Changes made per synchronisation of the record.
+HANDOVER_BATCH = 256
+HANDOVER_MAX_PATH = 4096
+HANDOVER_MAX_RECORD = 32 * 1024 * 1024
+
+def do_handover(src, home, uid, gid, devino, listfile, cap, seconds):
+    """Hand the folders and regular files under the pinned bind
+    source <src> that <uid> does not own to <uid>:<gid>, and append each
+    changed entry with its previous owner to <listfile> (root-only). The
+    source is opened like a pin (walk: one component at a time, no link,
+    inside the home) and must be the pinned object (<devino>); the home
+    itself is refused. Below it every entry is opened relative to its
+    folder's descriptor with O_NOFOLLOW and changed by descriptor (fchown),
+    never by name: a link is never followed and never changed, and an entry
+    swapped while the walk runs is the object that was opened.
+    The source must be on the same mount as the home (the pin's rule for
+    the path, and no mount between them), and the walk never leaves that
+    mount: a folder or file whose descriptor is on another mount (a bind
+    mount of any directory, also one of the same filesystem) is neither
+    entered nor changed. Each change is written to the record (in full)
+    and the record synchronised before the change is made (in batches of
+    HANDOVER_BATCH); when the record cannot take a line, the walk stops
+    there, and a record that cannot be synchronised changes nothing more. Left as they are and only counted (when another user owns
+    them): regular files with more than one hard link, everything that is
+    neither a folder nor a regular file (links, sockets, pipes, device
+    files), entries on another filesystem or mount (not entered), entries deeper than
+    HANDOVER_MAX_DEPTH or with a path longer than HANDOVER_MAX_PATH bytes,
+    and entries whose change failed. The folders are read one entry at a
+    time; at most <cap> entries and <seconds> seconds, and the record grows
+    to HANDOVER_MAX_RECORD bytes at most. Always prints one line, also when
+    it stops early:
+    `done|incomplete-<cap|deadline|record|error> changed=N entries=N
+    hardlinks=N otherfs=N other=N deep=N failed=N`; exit 0 = done,
+    2 = incomplete, 3 = refused."""
+    fd, st, kind = walk(src, home)
+    if f"{st.st_dev}:{st.st_ino}" != devino:
+        fail(f"{src} is not the object that is pinned")
+    if src == home:
+        fail(f"{src} is the account's home itself: not handed over")
+    hfd, _, _ = walk(home, home)
+    home_mnt, mnt = mnt_id(hfd), mnt_id(fd)
+    os.close(hfd)
+    if home_mnt is None or mnt is None:
+        fail("the mount of the folder cannot be told: not handed over")
+    if mnt != home_mnt:
+        fail(f"{src} is on another mount than the account's home: not handed over")
+    # The test harness (a user namespace maps one uid) cannot chown to the
+    # account: there the owner stays and only the record is written, and
+    # its one uid (0 there) may stand for the account.
+    fake = os.environ.get("AMIRA_HANDOVER_FAKE_CHOWN") == "1" and in_user_namespace()
+    # The harness's list of the changes it would have made, in order.
+    fake_log = os.environ.get("AMIRA_HANDOVER_FAKE_LOG") if fake else None
+    if (uid < 1 or gid < 1) and not fake:
+        fail("not an account's uid and gid")
+    d = os.path.dirname(listfile)
+    try:
+        dst = os.lstat(d)
+    except OSError as e:
+        fail(f"{d}: {e.strerror}")
+    if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != 0 or dst.st_mode & 0o077:
+        fail(f"{d} is not a root-only folder")
+    try:
+        rfd = os.open(listfile, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as e:
+        fail(f"{listfile}: {e.strerror}")
+    rst = os.fstat(rfd)
+    if not stat.S_ISREG(rst.st_mode) or rst.st_uid != 0:
+        fail(f"{listfile} is not a root-owned file")
+    # The record's name is on disk before the first change.
+    try:
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as e:
+        fail(f"{d}: {e.strerror}")
+    n = {"changed": 0, "entries": 0, "hardlinks": 0, "otherfs": 0, "other": 0, "deep": 0, "failed": 0}
+    size = [rst.st_size]
+    deadline = time.monotonic() + seconds
+    dev = st.st_dev
+
+    def note(what, est):
+        # Counted only when it is not the account's already.
+        if est.st_uid != uid:
+            n[what] += 1
+
+    def record(line):
+        # The whole line or a stop: a short write is continued, a failed
+        # or full one stops the walk.
+        if size[0] + len(line) > HANDOVER_MAX_RECORD:
+            raise Stop("record")
+        view = memoryview(line)
+        try:
+            while view:
+                w = os.write(rfd, view)
+                if w <= 0:
+                    raise OSError("short write")
+                view = view[w:]
+        except OSError:
+            # No part of a line stays: the record ends at the last whole one.
+            try:
+                os.ftruncate(rfd, size[0])
+            except OSError:
+                pass
+            raise Stop("record")
+        size[0] += len(line)
+
+    # Changes wait here until their record lines are on disk: (descriptor,
+    # path) pairs, each a duplicate that outlives the walk's own descriptor.
+    pending = []
+
+    def sync_record():
+        try:
+            os.fsync(rfd)
+        except OSError:
+            raise Stop("record")
+
+    def flush():
+        # The lines of the batch are synchronised first; only then are the
+        # owners changed. A record that cannot be synchronised changes
+        # nothing of the batch.
+        if not pending:
+            return
+        try:
+            sync_record()
+            for pfd, path in pending:
+                try:
+                    os.fchown(pfd, -1 if fake else uid, -1 if fake else gid)
+                    if fake_log:
+                        with open(fake_log, "ab") as fl:
+                            fl.write(os.fsencode(path) + b"\n")
+                except OSError:
+                    n["failed"] += 1
+                    record(record_line("unchanged", path))
+                    continue
+                n["changed"] += 1
+        finally:
+            for pfd, _ in pending:
+                try:
+                    os.close(pfd)
+                except OSError:
+                    pass
+            del pending[:]
+
+    def give(ofd, path):
+        ost = os.fstat(ofd)
+        if ost.st_uid == uid:
+            return
+        # The previous owner is recorded before the change.
+        record(record_line(f"{ost.st_uid}:{ost.st_gid}", path))
+        pending.append((os.dup(ofd), path))
+        if len(pending) >= HANDOVER_BATCH:
+            flush()
+
+    def tick():
+        n["entries"] += 1
+        if n["entries"] > cap:
+            raise Stop("cap")
+        if time.monotonic() > deadline:
+            raise Stop("deadline")
+
+    result = "done"
+    refused = False
+    # Depth first, one entry at a time: each level holds its folder's
+    # descriptor and an open directory iterator, never a whole listing.
+    stack = []
+    try:
+        if kind == "file":
+            tick()
+            ofd = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+            try:
+                ost = os.fstat(ofd)
+                if (ost.st_dev, ost.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(ost.st_mode):
+                    fail(f"{src} changed while it was opened")
+                if ost.st_nlink > 1:
+                    note("hardlinks", ost)
+                else:
+                    give(ofd, src)
+            finally:
+                os.close(ofd)
+        else:
+            top = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=fd)
+            tst = os.fstat(top)
+            if (tst.st_dev, tst.st_ino) != (st.st_dev, st.st_ino):
+                os.close(top)
+                fail(f"{src} changed while it was opened")
+            tick()
+            try:
+                stack.append((top, src, os.scandir(top)))
+            except OSError:
+                os.close(top)
+                raise
+            give(top, src)
+            while stack:
+                dfd, dpath, it = stack[-1]
+                entry = next(it, None)
+                if entry is None:
+                    it.close()
+                    os.close(dfd)
+                    stack.pop()
+                    continue
+                name = entry.name
+                path = f"{dpath}/{name}"
+                tick()
+                try:
+                    lst = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if lst.st_dev != dev:
+                    note("otherfs", lst)
+                    continue
+                if len(os.fsencode(path)) > HANDOVER_MAX_PATH or (stat.S_ISDIR(lst.st_mode) and len(stack) >= HANDOVER_MAX_DEPTH):
+                    note("deep", lst)
+                    continue
+                if stat.S_ISDIR(lst.st_mode):
+                    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+                elif stat.S_ISREG(lst.st_mode):
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+                else:
+                    note("other", lst)
+                    continue
+                try:
+                    ofd = os.open(name, flags, dir_fd=dfd)
+                except OSError:
+                    # Swapped for a link or removed since: not touched.
+                    note("other", lst)
+                    continue
+                ost = os.fstat(ofd)
+                if (ost.st_dev, ost.st_ino, stat.S_IFMT(ost.st_mode)) != (lst.st_dev, lst.st_ino, stat.S_IFMT(lst.st_mode)):
+                    os.close(ofd)
+                    note("other", ost)
+                    continue
+                if mnt_id(ofd) != mnt:
+                    # Another mount (a bind mount, also of this filesystem):
+                    # its mount point is not changed and not entered.
+                    os.close(ofd)
+                    note("otherfs", ost)
+                    continue
+                if stat.S_ISREG(ost.st_mode):
+                    try:
+                        if ost.st_nlink > 1:
+                            note("hardlinks", ost)
+                        else:
+                            give(ofd, path)
+                    finally:
+                        os.close(ofd)
+                    continue
+                try:
+                    give(ofd, path)
+                    sub = os.scandir(ofd)
+                except BaseException:
+                    os.close(ofd)
+                    raise
+                stack.append((ofd, path, sub))
+        flush()
+    except Stop as why:
+        result = f"incomplete-{why}"
+    except OSError:
+        result = "incomplete-error"
+    except SystemExit:
+        # A refusal (fail()): its own message is the answer.
+        refused = True
+        raise
+    finally:
+        for dfd, _, it in stack:
+            try:
+                it.close()
+                os.close(dfd)
+            except OSError:
+                pass
+        os.close(fd)
+        # A stopped walk still makes the changes whose lines it wrote, once
+        # they are synchronised (when that fails, none of them). The record
+        # is synchronised once more, and a failure there is reported.
+        try:
+            flush()
+            sync_record()
+        except (Stop, OSError):
+            if result == "done":
+                result = "incomplete-record"
+        os.close(rfd)
+        if not refused:
+            print(f"{result} changed={n['changed']} entries={n['entries']} hardlinks={n['hardlinks']} otherfs={n['otherfs']} other={n['other']} deep={n['deep']} failed={n['failed']}", flush=True)
+    sys.exit(0 if result == "done" else 2)
+
 def main(argv):
     verb = argv[1] if len(argv) > 1 else ""
     if verb == "pin" and len(argv) == 6:
@@ -3920,8 +4356,10 @@ def main(argv):
             os.unlink(os.path.join(os.path.dirname(target), f".{os.path.basename(target)}.lock"))
         except FileNotFoundError:
             pass
+    elif verb == "handover" and len(argv) == 10 and all(a.isdigit() for a in (argv[4], argv[5], argv[8], argv[9])):
+        do_handover(argv[2], argv[3], int(argv[4]), int(argv[5]), argv[6], argv[7], int(argv[8]), int(argv[9]))
     else:
-        fail("usage: bind-pin.py pin <source> <home> <target> <dry> | check <target> <dev:ino> | expect <target> | unpin <target>")
+        fail("usage: bind-pin.py pin <source> <home> <target> <dry> | check <target> <dev:ino> | expect <target> | unpin <target> | handover <source> <home> <uid> <gid> <dev:ino> <record> <max entries> <seconds>")
 
 if __name__ == "__main__":
     main(sys.argv)
@@ -4788,11 +5226,15 @@ if [ "$DRYRUN" = 1 ]; then
     cat -- "$model_src" > "$work/model.raw.json" 2>/dev/null || die "dry run: no AMIRA_COMPOSE_UP_TEST_MODEL"
 else
     # A deadline (an env_file may be a FIFO that never delivers; `config`
-    # can also outlive a plain SIGTERM, hence -k).
+    # can also outlive a plain SIGTERM, hence -k). Every profile is in the
+    # model (`--profile '*'`), each service keeping its `profiles`: every
+    # check below sees every service, and `up` (which enables no profile)
+    # knows the services behind a profile, so it neither starts them nor
+    # removes their containers as orphans.
     rc=0
     timeout -k 30 120 "$RUNUSER_BIN" -u "$tenant" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
         HOME=/nonexistent DOCKER_CONFIG=/nonexistent LANG=C.UTF-8 \
-        "$DOCKER_BIN" compose -p "$project" -f - --project-directory "$pdir" \
+        "$DOCKER_BIN" compose -p "$project" --profile '*' -f - --project-directory "$pdir" \
         --env-file /dev/null config --format json \
         < "$work/input.yml" > "$work/model.raw.json" 2> "$work/config.err" || rc=$?
     case "$rc" in
@@ -4819,6 +5261,12 @@ def inside_home: (. // "") as $p | ($p == $home or ($p | startswith($home + "/")
         as $k | select($s[$k] | present) | "\($n): \($k) is not allowed" ),
       ( select($s.deploy.resources.reservations.devices | present) | "\($n): device reservations" ),
       ( select($s.deploy.restart_policy | present) | "\($n): deploy.restart_policy is not allowed" ),
+      # Profiles are plain names (the helper and Compose must agree on which
+      # services are active: an empty or unusual name could differ).
+      ( select(($s.profiles // []) | type != "array") | "\($n): profiles must be a list" ),
+      ( ($s.profiles // []) | if type == "array" then .[] else empty end
+        | select((type != "string") or (test("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$") | not))
+        | "\($n): profile name \(tojson) is not allowed" ),
       ( ($s.container_name // "") | tostring | ascii_downcase
         | select(startswith("buildx_buildkit_") or startswith("amira-bld-") or test("^amira_.*_[0-9a-f]{8}$")) | "\($n): container_name \(.) is reserved" ),
       ( ($s.labels // {}) | (if type == "object" then keys[] else (.[] | tostring | split("=")[0]) end)
@@ -4865,6 +5313,18 @@ problems="$("$JQ_BIN" -r --arg user "${t_uid}:${t_gid}" --arg home "$home_real" 
 if [ -n "$problems" ]; then
     die "refused: $(head -n 5 <<<"$problems" | paste -sd ';' - | sed 's/;/; /g')"
 fi
+# The services `up` creates and converges: those without a profile. A
+# service behind a profile is checked and pinned like the others, but
+# nothing is built or pulled for it, `up` does not create it, and it is
+# never named to `up` (naming a service enables its profile).
+JQ_ACTIVE='select(((.profiles // []) | length) == 0)'
+all_svcs="$("$JQ_BIN" -r '(.services // {}) | keys[]' < "$work/model.raw.json")" || die "cannot read the compose model"
+active_svcs="$("$JQ_BIN" -r "(.services // {}) | to_entries[] | select(.value | $JQ_ACTIVE) | .key" < "$work/model.raw.json")" \
+    || die "cannot read the compose model"
+# A service of the model that sits behind a profile no deploy enables.
+svc_inactive() { # <service>
+    [[ $'\n'"$all_svcs"$'\n' == *$'\n'"$1"$'\n'* && $'\n'"$active_svcs"$'\n' != *$'\n'"$1"$'\n'* ]]
+}
 
 # Bind sources must exist and be symlink-free (the lexical check above runs
 # on the model; this one on the filesystem). Checked here for a quick
@@ -5040,7 +5500,7 @@ while IFS=$'\t' read -r svc ctx df target; do
         timed_out "$rc" && die "the image of $svc was not built within ${DEADLINE_BUILD_PULL_MIN} minutes (builds and pulls together): stopped"
         die "the image of $svc could not be built"
     fi
-done < <("$JQ_BIN" -r '(.services // {}) | to_entries[] | select(.value.build != null)
+done < <("$JQ_BIN" -r "(.services // {}) | to_entries[] | select(.value.build != null) | select(.value | $JQ_ACTIVE)"'
     | [.key, (.value.build.context // ""), (.value.build.dockerfile // ""), (.value.build.target // "")] | @tsv' \
     < "$work/model.raw.json")
 
@@ -5111,7 +5571,7 @@ while IFS=$'\t' read -r img policy platform; do
         timed_out "$rc" && die "the image $img was not pulled within ${DEADLINE_BUILD_PULL_MIN} minutes (builds and pulls together): stopped"
         die "the image $img could not be pulled"
     fi
-done < <("$JQ_BIN" -r '(.services // {})[] | select((.pull_policy // "") != "never" and (.image // "") != "")
+done < <("$JQ_BIN" -r "(.services // {})[] | $JQ_ACTIVE"' | select((.pull_policy // "") != "never" and (.image // "") != "")
     | [.image, (.pull_policy // ""), (.platform // "")] | @tsv' < "$work/model.json")
 
 # Right before `up`: the project folder and every bind source again (a
@@ -5130,15 +5590,33 @@ printf 'tenant\t%s\n' "$tenant" > "$work/pins.record"
 # changed since (a folder made again, a file saved by rename) gets its
 # services recreated; a pin a container of the project still mounts (a
 # service this deploy dropped or renamed) keeps its record line and stays.
+# The clean-up of a failed pin below keeps exactly the pins
+# this record names, so it is read through checked operations BEFORE any
+# pin is made: from the file itself (no process substitution whose failure
+# is invisible), and the lines read must be all the file's lines. A record
+# that is there but cannot be read stops the deploy with nothing pinned and
+# nothing unmounted.
 declare -A old_dev=() old_line=()
-if [ -f "$pins/record" ] && [ ! -L "$pins/record" ]; then
-    while IFS=$'\t' read -r okey okind odev osrc; do
+read_old_record() { # <record>
+    local f="$1" n=0 want okey okind odev osrc
+    [ -f "$f" ] && [ ! -L "$f" ] || return 1
+    want="$(wc -l < "$f")" || return 1
+    # An unterminated last line is read too, so it counts against `want`
+    # (wc -l counts newlines) and such a record is refused.
+    while IFS=$'\t' read -r okey okind odev osrc || [ -n "${okey:-}" ]; do
+        n=$((n + 1))
+        [ "$n" -gt 1 ] || continue
         [[ "$okey" =~ ^[0-9a-f]{16}$ ]] || continue
         old_dev[$okey]="$odev"
         old_line[$okey]="$okey"$'\t'"$okind"$'\t'"$odev"$'\t'"$osrc"
-    done < <(tail -n +2 -- "$pins/record")
+    done < "$f" || return 1
+    [ "$n" -ge 1 ] && [ "$n" = "$want" ]
+}
+if [ -e "$pins/record" ] || [ -L "$pins/record" ]; then
+    read_old_record "$pins/record" || die "the pin record of the stack ($pins/record) could not be read: nothing was pinned or unmounted; deploy again"
 fi
 changed_srcs='[]'
+changed_keys=()
 while IFS= read -r p; do
     [ -n "$p" ] || continue
     key="$(printf '%s' "$p" | sha256sum | cut -c1-16)"
@@ -5151,6 +5629,7 @@ while IFS= read -r p; do
     read -r pkind pdev <<<"$out"
     if [ -n "${old_dev[$key]:-}" ] && [ "${old_dev[$key]}" != "$pdev" ]; then
         changed_srcs="$("$JQ_BIN" -c --arg s "$p" '. + [$s]' <<<"$changed_srcs")"
+        changed_keys+=("$key")
     fi
     printf '%s\t%s\t%s\t%s\n' "$key" "$pkind" "$pdev" "$p" >> "$work/pins.record"
     pin_map="$("$JQ_BIN" -c --arg s "$p" --arg t "$pins/$key" '. + {($s): $t}' <<<"$pin_map")"
@@ -5167,27 +5646,45 @@ done < <("$JQ_BIN" -r '[(.services // {})[] | (.volumes // [])[] | select(.type 
 # folder mounted where the new model of its service does not mount one is
 # removed: Compose then has nothing to inherit it from. (Its anonymous
 # volumes are not carried over either; named volumes are untouched.)
+# A container of a service behind a profile is not recreated by `up`, so
+# nothing is carried over from it: it stays when it runs as the account's
+# user and every host folder it has is a pin of this stack that still holds
+# the same object. Otherwise (another user, a path that is not a pin, a pin
+# whose folder was made again) it is removed like the others.
+# It runs after this deploy's pins and their
+# record were published, so every refusal reconciles the pins first, as a
+# failed `up` does (the pins a container still mounts stay; when the
+# containers cannot be listed, nothing is touched).
+drop_failed() {
+    reconcile_pins 0 || echo "amira-compose-up: pins not reconciled after the failure" >&2
+    die "$@"
+}
 drop_inherit_sources() {
-    local ids want have id svc dest gone=" "
-    ids="$(project_ids --all)" || die "refusing to deploy: the stack's containers could not be listed (is Docker running?)"
+    local ids want have id svc dest cuser msrc gone=" "
+    ids="$(project_ids --all)" || drop_failed "refusing to deploy: the stack's containers could not be listed (is Docker running?)"
     [ -n "$ids" ] || return 0
     want="$("$JQ_BIN" -r '(.services // {}) | to_entries[] | .key as $k | (.value.volumes // [])[]
         | select(.type == "bind") | [$k, ((.target // "") | tostring | sub("/+$"; ""))] | @tsv' < "$work/model.json")" \
-        || die "cannot read the compose model"
+        || drop_failed "cannot read the compose model"
     # shellcheck disable=SC2086
     have="$(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$DOCKER_BIN" inspect $ids | "$JQ_BIN" -r '.[] | .Id as $i
         | ((.Config.Labels // {})["com.docker.compose.service"] // "") as $s
-        | (.Mounts // [])[] | select(.Type == "bind") | [$i, $s, ((.Destination // "") | sub("/+$"; ""))] | @tsv')" \
-        || die "refusing to deploy: the stack's containers could not be inspected"
-    while IFS=$'\t' read -r id svc dest; do
+        | ((.Config.User // "") | tostring) as $u
+        | (.Mounts // [])[] | select(.Type == "bind") | [$i, $s, ((.Destination // "") | sub("/+$"; "")), $u, (.Source // "")] | @tsv')" \
+        || drop_failed "refusing to deploy: the stack's containers could not be inspected"
+    while IFS=$'\t' read -r id svc dest cuser msrc; do
         [ -n "$id" ] || continue
         [[ "$gone" != *" $id "* ]] || continue
-        if ! grep -qxF -- "$svc"$'\t'"$dest" <<<"$want"; then
-            timeout -k 5 40 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$DOCKER_BIN" stop -t 10 -- "$id" >/dev/null 2>&1 || true
-            env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$DOCKER_BIN" rm -f -- "$id" >/dev/null || die "refusing to deploy: the earlier container $id (service $svc), which has a host folder at $dest that this deploy no longer mounts there, could not be removed"
-            gone+="$id "
+        if svc_inactive "$svc"; then
+            [ "$cuser" = "$OWN_USER" ] && [[ "$msrc" == "$pins/"* && "${msrc#"$pins/"}" =~ ^[0-9a-f]{16}$ ]] \
+                && [[ " ${changed_keys[*]:-} " != *" ${msrc#"$pins/"} "* ]] && continue
+        elif [[ $'\n'"$want"$'\n' == *$'\n'"$svc"$'\t'"$dest"$'\n'* ]]; then
+            continue
         fi
-    done <<<"$have"
+        timeout -k 5 40 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$DOCKER_BIN" stop -t 10 -- "$id" >/dev/null 2>&1 || true
+        env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$DOCKER_BIN" rm -f -- "$id" >/dev/null || drop_failed "refusing to deploy: the earlier container $id (service $svc), which has a host folder at $dest that this deploy does not keep, could not be removed"
+        gone+="$id "
+    done < <(printf '%s\n' "$have")
 }
 # After `up`, on every way out, so a failed redeploy leaves no pin mounted
 # without a record line. Kept:
@@ -5204,25 +5701,36 @@ reconcile_pins() { # <1 after a successful up | 0>
         used=""
     fi
     for k in "${pin_keys[@]}"; do
-        if { [ "$ok" = 1 ] && [[ " ${new_keys[*]:-} " == *" $k "* ]]; } || grep -qxF -- "$pins/$k" <<<"$used"; then
+        # A line of `used`, tested in the shell (no here-string: the test
+        # does not depend on a temporary file).
+        if { [ "$ok" = 1 ] && [[ " ${new_keys[*]:-} " == *" $k "* ]]; } || [[ $'\n'"$used"$'\n' == *$'\n'"$pins/$k"$'\n'* ]]; then
             keep+=("$k")
         fi
     done
     if [ -f "$pins/record" ]; then
         # Nothing is unmounted unless the new record was written and
-        # published: each step is checked by hand, since a
-        # caller's `|| true` switches errexit off in here.
-        local old
-        old="$(cat -- "$pins/record")" || { echo "amira-compose-up: the pin record could not be read; pins left as they are" >&2; return 1; }
+        # published: each step is checked by hand, since a caller's
+        # `|| true` switches errexit off in here. The record is streamed from
+        # the file itself, line by line, and every line must be read (no
+        # temporary file is involved, so a full /tmp cannot shorten it);
+        # every write is checked.
+        local want
+        want="$(wc -l < "$pins/record")" || { echo "amira-compose-up: the pin record could not be read; pins left as they are" >&2; return 1; }
         (
-            printf '%s\n' "${old%%$'\n'*}" || exit 1
-            while IFS= read -r line; do
-                if [ -n "$line" ] && [[ " ${keep[*]:-} " == *" ${line%%$'\t'*} "* ]]; then printf '%s\n' "$line" || exit 1; fi
-            done <<<"$(tail -n +2 <<<"$old")"
+            n=0
+            while IFS= read -r line || [ -n "$line" ]; do
+                n=$((n + 1))
+                if [ "$n" = 1 ]; then
+                    printf '%s\n' "$line" || exit 1
+                elif [ -n "$line" ] && [[ " ${keep[*]:-} " == *" ${line%%$'\t'*} "* ]]; then
+                    printf '%s\n' "$line" || exit 1
+                fi
+            done < "$pins/record" || exit 1
+            [ "$n" -ge 1 ] && [ "$n" = "$want" ] || exit 1
         ) > "$pins/.record.new" \
             && chmod 0600 -- "$pins/.record.new" \
             && mv -f -- "$pins/.record.new" "$pins/record" \
-            || { rm -f -- "$pins/.record.new"; echo "amira-compose-up: the pin record could not be written; pins left as they are" >&2; return 1; }
+            || { rm -f -- "$pins/.record.new"; echo "amira-compose-up: the pin record could not be read or written; pins left as they are" >&2; return 1; }
     fi
     pin_keys=("${keep[@]}")
     unpin "${pin_keys[@]}"
@@ -5234,7 +5742,7 @@ new_keys=("${pin_keys[@]}")
 still_used="$(project_bind_sources 2>/dev/null || true)"
 for okey in "${!old_line[@]}"; do
     [[ " ${pin_keys[*]} " == *" $okey "* ]] && continue
-    if grep -qxF -- "$pins/$okey" <<<"$still_used"; then
+    if [[ $'\n'"$still_used"$'\n' == *$'\n'"$pins/$okey"$'\n'* ]]; then
         printf '%s\n' "${old_line[$okey]}" >> "$work/pins.record"
         pin_keys+=("$okey")
     fi
@@ -5246,7 +5754,7 @@ install -m 0600 -- "$work/pins.record" "$pins/.record.new" && mv -f -- "$pins/.r
 recreate=()
 while IFS= read -r svc; do
     [ -n "$svc" ] && recreate+=("$svc")
-done < <("$JQ_BIN" -r --argjson c "$changed_srcs" '(.services // {}) | to_entries[]
+done < <("$JQ_BIN" -r --argjson c "$changed_srcs" "(.services // {}) | to_entries[] | select(.value | $JQ_ACTIVE)"'
     | select([(.value.volumes // [])[] | select(.type == "bind") | .source] | any(. as $s | $c | index($s)))
     | .key' < "$work/model.raw.json")
 "$JQ_BIN" --argjson m "$pin_map" '(.services // {}) |= map_values(

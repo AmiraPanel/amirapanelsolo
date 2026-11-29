@@ -34,6 +34,15 @@ pub use model::{
 ///   root or PHP socket is unreachable until a restart.
 /// - `W022` — a trusted proxy range wider than /24 (IPv4) or /64 (IPv6):
 ///   Cloudflare's published ranges are /12 to /22 and /29 to /32.
+/// - `W035` (MiraServe 0.1.8, only with Landlock on and `--fs`) — the
+///   checking process could not confirm Landlock (its own query, outside
+///   the service's sandbox). It says nothing about the file; a server that
+///   really cannot use Landlock refuses to START, which the restart and roll
+///   back of the applier handle.
+///
+/// `W033` (a site's PHP socket) is not here: it is a per-site warning
+/// ([`apply::PER_SITE_WARNINGS`]). `W034` only comes with `--trusted-paths`,
+/// which a panel never passes.
 ///
 /// `W021` ("a loopback or private listener serves real hostnames and no
 /// trusted proxy is set") is NOT accepted: since MiraServe e9131dd it no
@@ -42,7 +51,9 @@ pub use model::{
 #[must_use]
 pub fn panel_accepted_warnings(landlock: bool, wide_trusted_proxies: bool) -> Vec<String> {
     let mut codes = Vec::new();
-    if !landlock {
+    if landlock {
+        codes.push("W035".to_owned());
+    } else {
         codes.push("W003".to_owned());
     }
     if wide_trusted_proxies {

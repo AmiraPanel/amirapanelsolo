@@ -401,6 +401,38 @@ fn a_php_route_with_its_streamed_answer_cap_and_timeout_passes_strict_check() {
     assert!(status.success(), "miraserve check --strict --fs must exit 0");
 }
 
+/// MiraServe 0.1.8: a PHP site whose FastCGI socket the checking account
+/// cannot read and write gets W033 under `check --fs`. The panel leaves only
+/// that site out, with the reason, and applies the rest; the whole apply
+/// never fails on it. (Skips before 0.1.8, which has no W033.)
+#[test]
+fn a_php_site_with_an_unusable_socket_is_left_out_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(bin) = miraserve() else { return };
+    let f = Fixture::new(bin);
+    let socket = f.root.join("run/php8.3-fpm-usr_b.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("socket");
+    // Mode 0: the owner (the check runs as this user) may not use it.
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0)).unwrap();
+    let report = {
+        let applier = f.applier(true);
+        let text = amira_miraserve::render::render_config(&f.server(), &[f.static_site(), f.php_site()], &f.panel()).unwrap().text;
+        fs::write(&applier.config_path, text).unwrap();
+        run_check(&f.check_argv(), &applier.config_path).expect("check")
+    };
+    if !report.warnings.iter().any(|w| w.code == "W033") {
+        eprintln!("SKIPPED: this miraserve raises no W033 (before 0.1.8, or the check runs as root)");
+        return;
+    }
+    let applier = f.applier(true);
+    let out = applier.apply(&f.server(), &[f.static_site(), f.php_site()], &f.panel(), false).expect("a W033 never fails the whole apply");
+    assert_eq!(out.rejected.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["b.test"], "{:?}", out.rejected);
+    assert!(out.rejected[0].reasons.iter().any(|r| r.starts_with("W033: ")), "{:?}", out.rejected);
+    let text = fs::read_to_string(&applier.config_path).unwrap();
+    assert!(text.contains("site \"a.test\"") && !text.contains("site \"b.test\""), "{text}");
+    assert!(run_check(&f.check_argv(), &applier.config_path).unwrap().blocking(&[]).is_empty(), "what is on disk passes the strict check");
+}
+
 #[test]
 fn bad_sites_are_named_left_out_and_the_rest_is_served() {
     let Some(bin) = miraserve() else { return };

@@ -150,6 +150,11 @@ async fn deploy_git(args: Value, user: &AuthUser, state: &Arc<AppState>) -> Resu
     // container is published on it.
     let deploy_on_push = args.get("deploy_on_push").and_then(Value::as_bool).unwrap_or(true);
 
+    // A new container: nothing stored, so a placeholder is refused.
+    let mut env_vars = args.get("env_vars").filter(|v| v.is_object()).cloned();
+    if let Some(Value::Object(env)) = env_vars.as_mut() {
+        crate::mcp::secret_output::restore_placeholders(env, None)?;
+    }
     let req = CreateDockerfileContainerRequest {
         name: name.to_owned(),
         git_repo_url: repo_url.to_owned(),
@@ -161,7 +166,7 @@ async fn deploy_git(args: Value, user: &AuthUser, state: &Arc<AppState>) -> Resu
         container_port: Some(opt_i32(&args, "container_port").unwrap_or(80)),
         memory_limit_mb: opt_i32(&args, "memory_limit_mb"),
         cpu_limit_pct: opt_i32(&args, "cpu_limit_pct"),
-        env_vars: args.get("env_vars").filter(|v| v.is_object()).cloned(),
+        env_vars,
         volumes: None,
         restart_policy: "always".to_owned(),
     };

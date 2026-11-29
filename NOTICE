@@ -18,11 +18,11 @@ not grant rights to them; see TRADEMARKS.md.
 
 MiraServe
 ---------
-The release package of Amira Solo installs MiraServe 0.1.5 as its default web
+The release package of Amira Solo installs MiraServe 0.1.8 as its default web
 server. MiraServe is separate free software, licensed under the Apache License
 2.0 or the MIT License, at your option (Apache-2.0 OR MIT). It is not built
 from this repository. Its source: https://github.com/MiraServe/miraserve;
-binaries and checksums: https://miraserve.org/dl/v0.1.5/. Its licence files
+binaries and checksums: https://miraserve.org/dl/v0.1.8/. Its licence files
 and third-party notices are in the package's miraserve/ folder.
 
 Third-party software

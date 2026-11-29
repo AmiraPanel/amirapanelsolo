@@ -69,7 +69,7 @@ MIRASERVE_CANDIDATE="${MIRASERVE_CONF_DIR}/candidate.kdl"
 
 # The names the panel answers on before the setup wizard gives it a hostname:
 # every global IPv4 address, every stable global IPv6 address (in brackets,
-# the way a browser sends it — MiraServe cdfc7bc and later take that as a
+# the way a browser sends it — MiraServe 0.1.0 and later take that as a
 # site name) and this machine's full name. One name per line.
 #
 # The name: `hostname -f` asks the resolver for the canonical name and
@@ -160,13 +160,18 @@ MIRASERVE_SWITCH_DIR="/usr/local/lib/amira-solo/switch"
 # single addresses). Any other warning is shown.
 miraserve_check_quiet() {
     local out rc
-    # MiraServe 013bc91+: the warnings the panel causes on purpose are named
-    # to `check --strict` (the rest stay errors); older ones: `check --fs`.
+    # MiraServe 0.1.0 and later: the warnings the panel causes on purpose are
+    # named to `check --strict` (the rest stay errors); a binary without
+    # `--allow-warning`: `check --fs`.
     # W032 (MiraServe 0.1.3): a whole-site password over plain HTTP on a site
     # without a valid certificate — what the panel writes on purpose (Rust
     # accepted_warnings); an older binary never raises it.
+    # MiraServe 0.1.8: W035 (this check could not confirm Landlock; the
+    # panel accepts it too) and W033 (one site's PHP socket the server account
+    # cannot use: the panel leaves that site out; here it is shown, and one
+    # site never stops the whole switch). Older binaries take unknown codes.
     local allow=()
-    if "$MIRASERVE_BIN_DEST" check --help 2>&1 | grep -q -- '--allow-warning'; then allow=(--strict --allow-warning W022 --allow-warning W002 --allow-warning W005 --allow-warning W023 --allow-warning W024 --allow-warning W026 --allow-warning W027 --allow-warning W032); fi
+    if "$MIRASERVE_BIN_DEST" check --help 2>&1 | grep -q -- '--allow-warning'; then allow=(--strict --allow-warning W022 --allow-warning W002 --allow-warning W005 --allow-warning W023 --allow-warning W024 --allow-warning W026 --allow-warning W027 --allow-warning W032 --allow-warning W033 --allow-warning W035); fi
     out="$(sudo -u "$MIRASERVE_USER" "$MIRASERVE_BIN_DEST" check "${allow[@]}" --fs "$MIRASERVE_CONF" 2>&1)"; rc=$?
     if [[ $rc -ne 0 ]]; then
         printf '%s\n' "$out"
@@ -285,20 +290,19 @@ miraserve_binary_fits() {
         log_error "This miraserve is too old for the panel (no 'check --fs')."
         return 1
     fi
-    # Needed: its own access-log file with rotation (595f6f9), the
-    # site index order (ad2c52e), {rest} in redirects (f4c2ef2).
+    # Needed: its own access-log file with rotation, the site index order,
+    # and {rest} in redirects (all in MiraServe 0.1.0).
     if ! "$bin" run --help 2>/dev/null | grep -q -- '--access-log'; then
-        log_error "This miraserve is too old for this panel build (no 'run --access-log'): commit e9131dd or later is needed."
+        log_error "This miraserve is too old for this panel build (no 'run --access-log'): MiraServe 0.1.0 or later is needed."
         return 1
     fi
-    # Needed: `respond` (suspended sites) and `strip-prefix` (terminal,
-    # code editor): MiraServe e9131dd; `rewrite` (regex redirects,
-    # .htaccess import): c5628d1; `pass`, `(?i)` and the condition block of
-    # a rule (hotlink protection): cae664d; `replay-safe-methods` on a
-    # FastCGI route (a GET lost in a PHP-FPM reload is sent once more — off
-    # by default since then): 811ab8d.
-    # (The commit asked for is 565396c: its static lookup also works under
-    # this unit's RestrictSUIDSGID=yes. That cannot be seen by `check`.)
+    # Needed (MiraServe 0.1.0): `respond` (suspended sites), `strip-prefix`
+    # (terminal, code editor), `rewrite` (regex redirects, .htaccess import),
+    # `pass`, `(?i)` and the condition block of a rule (hotlink protection),
+    # and `replay-safe-methods` on a FastCGI route (a GET lost in a PHP-FPM
+    # reload is sent once more; off by default). The same release's static
+    # lookup also works under this unit's RestrictSUIDSGID=yes, which
+    # `check` cannot show.
     # An older binary refuses the file; this one must call it valid.
     local probe probe_out
     probe="$(mktemp --suffix=.kdl)"
@@ -306,48 +310,47 @@ miraserve_binary_fits() {
     probe_out="$("$bin" check "$probe" 2>&1 || true)"
     rm -f "$probe"
     if ! echo "$probe_out" | grep -q 'is valid'; then
-        log_error "This miraserve is too old for this panel build (it needs 'respond', 'strip-prefix', rewrite rules with 'pass', '(?i)' and a condition block, and 'replay-safe-methods' on a FastCGI route): commit 149324c or later is needed."
+        log_error "This miraserve is too old for this panel build (it needs 'respond', 'strip-prefix', rewrite rules with 'pass', '(?i)' and a condition block, and 'replay-safe-methods' on a FastCGI route): MiraServe 0.1.0 or later is needed."
         echo "$probe_out" | grep -i 'error\|\[E[0-9]' | head -5 >&2 || true
         return 1
     fi
-    # Needed (afa5ea3): a `deny` rule also covers the path an internal
-    # rewrite ends at (215617c), and `miraserve reload` no longer ends a
-    # server that is still starting (afa5ea3). The second fix cannot be seen
-    # from outside; the first comes with a check that can: since 215617c
-    # `respond 401` is refused. A binary that calls this file valid is older.
+    # Needed (MiraServe 0.1.0): a `deny` rule also covers the path an
+    # internal rewrite ends at, and `miraserve reload` does not end a server
+    # that is still starting. The second cannot be seen from outside; the
+    # first comes with a check that can: `respond 401` is refused. A binary
+    # that calls this file valid is older.
     probe="$(mktemp --suffix=.kdl)"
     printf 'server {\n    listen "127.0.0.1:65001" protocols="h2,h1"\n}\nsite "probe.invalid" {\n    route "/*" {\n        respond 401\n    }\n}\n' > "$probe"
     probe_out="$("$bin" check "$probe" 2>&1 || true)"
     rm -f "$probe"
     if echo "$probe_out" | grep -q 'is valid'; then
-        log_error "This miraserve is too old for this panel build (older than 215617c): commit 149324c or later is needed."
+        log_error "This miraserve is too old for this panel build (it accepts 'respond 401'): MiraServe 0.1.0 or later is needed."
         return 1
     fi
-    # Needed (e42d428): a deny rule also covers the script the server
-    # picks itself (index file, try-files fallback), and `miraserve reload`
-    # says at once when the running server is from an older MiraServe
-    # (17ec17b, e42d428). What `check` can show of it: since 17ec17b
-    # `try-files … "=401"` is refused. (e42d428 itself — the wording of one
-    # reload answer — cannot be told from 17ec17b this way.)
+    # Needed (MiraServe 0.1.0): a deny rule also covers the script the
+    # server picks itself (index file, try-files fallback), and `miraserve
+    # reload` says at once when the running server is from an older
+    # MiraServe. What `check` can show of it: `try-files … "=401"` is
+    # refused. (The wording of the reload answer cannot be told this way.)
     probe="$(mktemp --suffix=.kdl)"
     printf 'server {\n    listen "127.0.0.1:65001" protocols="h2,h1"\n}\nsite "probe.invalid" {\n    root "/var/empty-amira-probe"\n    route "/*" {\n        try-files "{path}" "=401"\n    }\n}\n' > "$probe"
     probe_out="$("$bin" check "$probe" 2>&1 || true)"
     rm -f "$probe"
     if echo "$probe_out" | grep -q 'is valid'; then
-        log_error "This miraserve is too old for this panel build (older than 17ec17b): commit 149324c or later is needed."
+        log_error "This miraserve is too old for this panel build (it accepts 'try-files … \"=401\"'): MiraServe 0.1.0 or later is needed."
         return 1
     fi
-    # Needed: 149324c (the panel writes `min-response-rate-bytes-per-sec`;
-    # HTTP/2 slow downloads are no longer cut; the compressed-file cache and
-    # ETag include the inode change time). What `check` can show: the name
-    # `min-response-rate-bytes-per-sec` exists since 6a91e64 (8130b78).
-    # 149324c itself cannot be told from 6a91e64 this way.
+    # Needed (MiraServe 0.1.0): the panel writes
+    # `min-response-rate-bytes-per-sec`; HTTP/2 slow downloads are not cut;
+    # the compressed-file cache and ETag include the inode change time.
+    # What `check` can show: whether the name
+    # `min-response-rate-bytes-per-sec` is known.
     probe="$(mktemp --suffix=.kdl)"
     printf 'server {\n    listen "127.0.0.1:65001" protocols="h2,h1"\n    timeouts {\n        min-response-rate-bytes-per-sec 2048\n    }\n}\nsite "probe.invalid" {\n    route "/*" {\n        respond 503\n    }\n}\n' > "$probe"
     probe_out="$("$bin" check "$probe" 2>&1 || true)"
     rm -f "$probe"
     if ! echo "$probe_out" | grep -q 'is valid'; then
-        log_error "This miraserve is too old for this panel build (older than 6a91e64: no 'min-response-rate-bytes-per-sec'): commit 149324c or later is needed."
+        log_error "This miraserve is too old for this panel build (no 'min-response-rate-bytes-per-sec'): MiraServe 0.1.0 or later is needed."
         return 1
     fi
     return 0
@@ -362,7 +365,7 @@ miraserve_binary_fits() {
 # server is left running on the old binary — the install writes a new file
 # and restarts further down — and the panel restarts it itself if it wants
 # a reload before that.
-# `systemctl restart miraserve`. MiraServe 149324c and later exit non-zero
+# `systemctl restart miraserve`. MiraServe 0.1.0 and later exit non-zero
 # when they stop with access-log lines they could not write ("… not
 # written; they are lost"); when the restart answers an error but the new
 # process runs, that is said and counts as a restart — it must not block an
@@ -650,7 +653,7 @@ install_miraserve() {
 
     # ─── Binary ───────────────────────────────────────────────────────────
     # Whether a running server is about to get another binary under it:
-    # since 17ec17b a new `miraserve reload` does not signal a server that
+    # since MiraServe 0.1.0 a new `miraserve reload` does not signal a server that
     # an older MiraServe started, so that server has to be restarted before
     # anything asks it to reload (miraserve_restart_after_binary_change).
     local binary_changed=0 was_running=0
@@ -704,7 +707,7 @@ install_miraserve() {
     local term
     while IFS= read -r -d '' term; do safe_fs meta "$term" - 0600 || true; done < <(find "${AMIRA_HOME}/miraserve/terminal" -maxdepth 1 -type f -print0 2>/dev/null)
     safe_mkdirs "$AMIRA_USER:$AMIRA_GROUP" 0755 "${AMIRA_HOME}/web" "${AMIRA_HOME}/web/suspended" "${AMIRA_HOME}/web/error-pages" || return 1
-    # MiraServe 39c87f3: a server log inside a site root is refused (it
+    # MiraServe refuses a server log inside a site root (it
     # could be served). Every site root is under /home or the panel's
     # folder; the logs are not, and this stays so.
     case "$MIRASERVE_LOG_DIR/" in
@@ -746,7 +749,7 @@ EOF
     # is read from <root>/.well-known/acme-challenge/<token>. So the webroot
     # holds that folder, and the panel's usual challenge folder becomes a
     # link to it — solo.toml keeps `acme_challenge_dir` as on Nginx.
-    # Root's: MiraServe 1a77e01 serves a token from its
+    # Root's: MiraServe serves a token from its
     # server-level acme-webroot only when the folder and the file are root's
     # or its own and not group/other-writable; the panel writes tokens
     # through the root helper (`rootfs acme-token put`), root:root 0644.
@@ -819,7 +822,7 @@ HTML
     # No environment, no user site-packages for a script root runs.
     sed -i '1s|.*|#!/usr/bin/python3 -I|' "$MIRASERVE_CERT_HELPER" || return 1
     install -d -o root -g "$MIRASERVE_USER" -m 0750 "$MIRASERVE_CERT_DIR" || return 1
-    # Users files of password-protected sites (MiraServe b21c33f): made
+    # Users files of password-protected sites (MiraServe basic-auth): made
     # before any configuration names one; only the helper writes in it.
     install -d -o root -g root -m 0755 /etc/miraserve || return 1
     install -d -o root -g "$MIRASERVE_USER" -m 0750 /etc/miraserve/auth || return 1
@@ -912,7 +915,7 @@ EOF
         --user "$MIRASERVE_USER" --group "$MIRASERVE_USER" --home-docroots \
         > /etc/systemd/system/miraserve.service
     if ! grep -q '^ProtectHome=read-only' /etc/systemd/system/miraserve.service; then
-        log_error "This miraserve does not write ProtectHome=read-only (needs commit 39b3188 or later): sites under /home would be invisible."
+        log_error "This miraserve does not write ProtectHome=read-only (MiraServe 0.1.0 or later is needed): sites under /home would be invisible."
         return 1
     fi
     mkdir -p /etc/systemd/system/miraserve.service.d || return 1

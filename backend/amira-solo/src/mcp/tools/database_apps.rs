@@ -233,6 +233,17 @@ pub async fn delete_app(
     Ok(ToolsCallResult::json(&json!({"deleted": true, "app_name": app.name, "port": app.port, "port_free": true})))
 }
 
+/// The env an `update_app_env` call stores. The given map REPLACES the
+/// stored one (a name left out is removed); a placeholder value ("[hidden
+/// secret: see the panel]", "***") keeps the stored value of that name, and
+/// one for a name without a stored value is refused. Pure.
+fn new_app_env(mut given: Value, stored: Option<&Value>) -> Result<Value, AppError> {
+    if let Value::Object(env) = &mut given {
+        crate::mcp::secret_output::restore_placeholders(env, stored)?;
+    }
+    Ok(given)
+}
+
 pub async fn update_app_env(
     args: Value,
     user: &AuthUser,
@@ -248,6 +259,7 @@ pub async fn update_app_env(
         .ok_or_else(|| AppError::BadRequest("env_vars is required".to_owned()))?;
 
     let app = lookup_app(app_name, user, state).await?;
+    let env_vars = new_app_env(env_vars, app.env_vars.as_ref())?;
 
     let req = UpdateAppRequest {
         entry_point: args
@@ -268,4 +280,29 @@ pub async fn update_app_env(
 
     let updated = apps::update_app(&state.db, app.id, user.id, req).await?;
     Ok(ToolsCallResult::json(&updated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::new_app_env;
+    use crate::mcp::secret_output::HIDDEN;
+    use serde_json::json;
+
+    /// `update_app_env` with a hidden secret sent back as its
+    /// placeholder keeps the secret; a name left out is removed, a new
+    /// value replaces, a placeholder for an unknown name is refused.
+    #[test]
+    fn update_app_env_keeps_hidden_secrets() {
+        let stored = json!({"DB_PASSWORD": "s3cret", "OLD": "1", "PORT": "3000"});
+        let given = json!({"DB_PASSWORD": HIDDEN, "PORT": "4000", "NEW": "x"});
+        let env = new_app_env(given, Some(&stored)).unwrap();
+        assert_eq!(env, json!({"DB_PASSWORD": "s3cret", "PORT": "4000", "NEW": "x"}), "OLD (left out) is gone, the secret is kept");
+        let e = new_app_env(json!({"API_TOKEN": HIDDEN}), Some(&stored)).unwrap_err().to_string();
+        assert!(e.contains("API_TOKEN") && e.contains("no stored value"), "{e}");
+        assert!(new_app_env(json!({"API_TOKEN": "***"}), None).is_err());
+        // The tool passes the result as the new env (replace, not merge).
+        let src = include_str!("database_apps.rs");
+        let body = &src[src.find("pub async fn update_app_env(").unwrap()..];
+        assert!(body.find("new_app_env(env_vars, app.env_vars.as_ref())").unwrap() < body.find("env_vars: Some(env_vars)").unwrap());
+    }
 }

@@ -9,11 +9,11 @@ not built from this repository.
 
 ## Which one you get
 
-- **Release package:** a new install uses MiraServe 0.1.5, which the package
+- **Release package:** a new install uses MiraServe 0.1.8, which the package
   carries in its `miraserve/` folder together with MiraServe's licence files.
   To install Nginx instead, run the installer with `AMIRA_SOLO_WEB_SERVER=nginx`.
-- **Your own build:** build MiraServe 0.1.5 or download it from
-  [miraserve.org/dl/v0.1.5](https://miraserve.org/dl/v0.1.5/), and pack it with
+- **Your own build:** build MiraServe 0.1.8 or download it from
+  [miraserve.org/dl/v0.1.8](https://miraserve.org/dl/v0.1.8/), and pack it with
   `installer/solo/build-release.sh --with-miraserve /path/to/miraserve`, or give
   it to the installer with `AMIRA_MIRASERVE_BIN=/path/to/miraserve`. A package
   built with `--nginx-only` installs Nginx.
