@@ -40,6 +40,11 @@ pub struct Runtime {
     /// Where the panel binary listens (127.0.0.1).
     pub backend_port: u16,
     pub home_base: String,
+    /// systemd-resolved's folder when `/etc/resolv.conf` links into it
+    /// ([`resolver_tree`]), read at start: an extra read-tree, so name
+    /// lookups keep working when resolved replaces its file (a network
+    /// lease renewal). `None` elsewhere.
+    pub resolver_tree: Option<String>,
 }
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -96,8 +101,41 @@ impl Runtime {
         if cfg.panel_port.is_none() {
             cfg.panel_port = config.panel.port;
         }
-        Self { cfg, backend_port: config.server.port, home_base: config.paths.home_base.clone() }
+        let resolver_tree = resolver_tree(std::fs::read_link(RESOLV_CONF).ok().as_deref()).map(str::to_owned);
+        Self { cfg, backend_port: config.server.port, home_base: config.paths.home_base.clone(), resolver_tree }
     }
+}
+
+/// The resolver file every program reads.
+const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// Where systemd-resolved keeps the files `/etc/resolv.conf` links to.
+pub const RESOLVED_DIR: &str = "/run/systemd/resolve";
+
+/// [`RESOLVED_DIR`] when `/etc/resolv.conf` is a link into it (`link`: the
+/// link's target, relative to `/etc` or absolute; `None`: not a link). Only
+/// the folder of systemd-resolved — a link anywhere else, or a plain file,
+/// gives `None`. `/var/run` is the same as `/run`.
+#[must_use]
+pub fn resolver_tree(link: Option<&Path>) -> Option<&'static str> {
+    use std::path::Component;
+    let link = link?;
+    let joined = if link.is_absolute() { link.to_path_buf() } else { Path::new("/etc").join(link) };
+    // Lexically: the folder may be missing while resolved is stopped.
+    let mut parts: Vec<String> = Vec::new();
+    for c in joined.components() {
+        match c {
+            Component::Normal(n) => parts.push(n.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    if parts.first().map(String::as_str) == Some("var") && parts.get(1).map(String::as_str) == Some("run") {
+        parts.remove(0);
+    }
+    let inside = parts.len() > 3 && parts[..3] == ["run", "systemd", "resolve"];
+    inside.then_some(RESOLVED_DIR)
 }
 
 pub fn init(config: &Config) {
@@ -1933,6 +1971,10 @@ async fn run_apply(rt: &'static Runtime, force_reload: bool, dry_run: bool) -> R
         if action == amira_miraserve::Action::Restarted {
             // Every open connection was cut: this must be visible.
             tracing::warn!(rejected = rejected.len(), "MiraServe was RESTARTED to apply the configuration (it was not running, or a listener / sandbox setting changed)");
+        } else if action == amira_miraserve::Action::RestartedOnRequest {
+            // The reload was refused until a restart (a system file MiraServe
+            // read at start was replaced, e.g. by an operating-system update).
+            tracing::warn!(rejected = rejected.len(), "MiraServe asked for a restart to load the configuration (a system file it reads at start was replaced); it was restarted once and runs the new configuration");
         } else {
             tracing::debug!(?action, rejected = rejected.len(), "MiraServe configuration applied");
         }
@@ -2447,9 +2489,27 @@ pub async fn set_blocklist(cidrs: Vec<String>) -> Result<(), AppError> {
 /// folder /etc/miraserve/auth: MiraServe grants a site's basic-auth users
 /// file itself, and refuses that folder as a read-tree (E202). A configured
 /// list that names it (an older solo.toml) loses it here.
+///
+/// Plus systemd-resolved's folder when `/etc/resolv.conf` links into it
+/// ([`Runtime::resolver_tree`]): resolved replaces its file there (a lease
+/// renewal), and MiraServe can read the new one only through a grant on the
+/// folder. Never when a socket tree (or a configured tree) already overlaps
+/// it: the trees stay disjoint. A change of this list changes the restart
+/// fingerprint, so the first apply with it restarts MiraServe once (a reload
+/// does not add a grant).
 fn read_trees(rt: &Runtime) -> Vec<String> {
     let auth = crate::services::directory_privacy::MIRASERVE_AUTH_ROOT;
-    rt.cfg.read_trees.iter().filter(|t| t.trim_end_matches('/') != auth).cloned().collect()
+    let mut trees: Vec<String> = rt.cfg.read_trees.iter().filter(|t| t.trim_end_matches('/') != auth).cloned().collect();
+    if let Some(resolved) = rt.resolver_tree.as_deref() {
+        let overlaps = |t: &String| {
+            let t = t.trim_end_matches('/');
+            t == resolved || resolved.starts_with(&format!("{t}/")) || t.starts_with(&format!("{resolved}/"))
+        };
+        if !trees.iter().chain(&rt.cfg.socket_trees).any(overlaps) {
+            trees.push(resolved.to_owned());
+        }
+    }
+    trees
 }
 
 /// The 422 of a password or a visitor list for ONE folder on MiraServe.
@@ -3015,7 +3075,7 @@ mod tests {
         let mut cfg = MiraserveConfig::default();
         cfg.panel_port = Some(3080);
         cfg.panel_hosts = vec!["203.0.113.7".into()];
-        Runtime { cfg, backend_port: 3090, home_base: "/home".into() }
+        Runtime { cfg, backend_port: 3090, home_base: "/home".into(), resolver_tree: None }
     }
 
     fn php(domain: &str) -> StoredSite {
@@ -3451,6 +3511,53 @@ mod tests {
     }
 
     #[test]
+    fn the_resolver_folder_is_found_only_behind_a_resolved_link() {
+        let tree = |l: Option<&str>| resolver_tree(l.map(Path::new));
+        // Ubuntu's default (relative), and the absolute forms.
+        assert_eq!(tree(Some("../run/systemd/resolve/stub-resolv.conf")), Some(RESOLVED_DIR));
+        assert_eq!(tree(Some("/run/systemd/resolve/stub-resolv.conf")), Some(RESOLVED_DIR));
+        assert_eq!(tree(Some("/run/systemd/resolve/resolv.conf")), Some(RESOLVED_DIR));
+        assert_eq!(tree(Some("/var/run/systemd/resolve/stub-resolv.conf")), Some(RESOLVED_DIR));
+        // A plain file (PowerDNS installs), or a link elsewhere: nothing.
+        assert_eq!(tree(None), None);
+        assert_eq!(tree(Some("/run/resolvconf/resolv.conf")), None);
+        assert_eq!(tree(Some("../run/systemd/resolve")), None, "the folder itself is no resolver file");
+        assert_eq!(tree(Some("/run/systemd/resolved/x")), None);
+        assert_eq!(tree(Some("/run/systemd/resolve/../../../etc/x")), None);
+    }
+
+    #[test]
+    fn the_resolver_folder_is_a_read_tree_only_on_a_resolved_server() {
+        let mut rt = rt();
+        let line = |rt: &Runtime| {
+            let (server, sites, panel) = build(rt, &State::default(), &[]);
+            let text = render::render_config(&server, &sites, &panel).expect("render").text;
+            (text.lines().find(|l| l.trim_start().starts_with("read-tree")).unwrap_or_default().trim().to_owned(), server.restart_fingerprint())
+        };
+        let (without, fp_without) = line(&rt);
+        assert_eq!(without, r#"read-tree "/home" "/opt/amira-solo/acme-webroot" "/opt/amira-solo/frontend" "/opt/amira-solo/web" "/var/lib/amira-solo-certs""#);
+        rt.resolver_tree = Some(RESOLVED_DIR.to_owned());
+        let (with, fp_with) = line(&rt);
+        assert_eq!(with, r#"read-tree "/home" "/opt/amira-solo/acme-webroot" "/opt/amira-solo/frontend" "/opt/amira-solo/web" "/run/systemd/resolve" "/var/lib/amira-solo-certs""#);
+        assert!(!read_trees(&rt).iter().any(|t| rt.cfg.socket_trees.contains(t)));
+        // Newly added: the running server must be restarted once (a reload
+        // does not add a grant); the same list again: no restart.
+        assert_ne!(fp_with, fp_without);
+        assert_eq!(line(&rt).1, fp_with);
+        // Never overlapping a socket tree or a configured tree.
+        rt.cfg.socket_trees = vec!["/run".into()];
+        assert!(!read_trees(&rt).contains(&RESOLVED_DIR.to_owned()));
+        rt.cfg.socket_trees = vec!["/run/systemd/resolve/sock".into()];
+        assert!(!read_trees(&rt).contains(&RESOLVED_DIR.to_owned()));
+        rt.cfg.socket_trees = vec!["/run/php".into()];
+        rt.cfg.read_trees.push("/run/systemd/resolve/".into());
+        assert_eq!(read_trees(&rt).iter().filter(|t| t.starts_with(RESOLVED_DIR)).count(), 1);
+        // Landlock off: no trees at all.
+        rt.cfg.landlock = false;
+        assert!(line(&rt).0.is_empty());
+    }
+
+    #[test]
     fn the_users_folder_is_never_a_read_tree() {
         let mut rt = rt();
         rt.cfg.read_trees = vec!["/home".into(), "/etc/miraserve/auth".into(), "/etc/miraserve/auth/".into()];
@@ -3752,7 +3859,7 @@ mod tests {
         cfg.default_key = p("ssl/panel.key");
         cfg.read_trees = vec![p("home"), p("ssl"), p("frontend"), p("web"), p("acme-webroot")];
         cfg.socket_trees = vec![p("run")];
-        let rt = Runtime { cfg, backend_port: 3090, home_base: p("home") };
+        let rt = Runtime { cfg, backend_port: 3090, home_base: p("home"), resolver_tree: None };
 
         let site = |domain: &str| StoredSite {
             kind: StoredKind::Php { username: "usr_a".into(), php_version: "8.3".into(), docroot: p(&format!("home/usr_a/public_html/{domain}")) },
@@ -3886,7 +3993,7 @@ mod tests {
         // Copies: all or nothing.
         let mut cfg = MiraserveConfig::default();
         cfg.error_pages_dir = tmp.path().join("copies").to_string_lossy().into_owned();
-        let rt = Runtime { cfg, backend_port: 3090, home_base: "/home".into() };
+        let rt = Runtime { cfg, backend_port: 3090, home_base: "/home".into(), resolver_tree: None };
         let mut sources = BTreeMap::new();
         sources.insert(404, "/errors/404.html".to_owned());
         sources.insert(500, "/errors/link.html".to_owned());

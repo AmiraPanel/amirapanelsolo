@@ -70,6 +70,7 @@ fn main() -> ExitCode {
                 Action::Unchanged => "unchanged",
                 Action::Reloaded => "reloaded",
                 Action::Restarted => "restarted",
+                Action::RestartedOnRequest => "restarted_on_request",
             };
             println!("{}", json!({ "ok": true, "action": action, "sites_written": out.sites_written, "rejected": rejected_json(&out.rejected), "warnings": rejected_json(&out.warnings) }));
             if out.rejected.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(2) }

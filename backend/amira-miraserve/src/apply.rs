@@ -18,7 +18,11 @@
 //!    of paths). Since MiraServe c4654d3 the reload command runs the same
 //!    filesystem checks as step 1 and waits for the server's answer, so its
 //!    exit code is the result of the reload itself.
-//! 5. When that fails, put the previous file back and say so.
+//! 5. When that fails, put the previous file back and say so. A reload
+//!    MiraServe refuses with `restart required:` (a file it granted at start,
+//!    such as `/etc/ca-certificates.conf`, was replaced by a package update)
+//!    is not about the file: MiraServe is restarted ONCE with the new file;
+//!    only when that fails does the previous file go back (one more restart).
 //!
 //! All commands are `argv` lists given by the panel (they differ between a
 //! root-owned production box and an unprivileged test), run synchronously:
@@ -72,6 +76,9 @@ pub enum Action {
     Unchanged,
     Reloaded,
     Restarted,
+    /// The reload was refused with `restart required:` ([`RESTART_REQUIRED`])
+    /// and one restart put the new file into service.
+    RestartedOnRequest,
 }
 
 /// A successful apply.
@@ -123,6 +130,9 @@ pub const START_FAILED: &str = "the service could not be started: ";
 
 fn activate_text(message: &str, restored: bool) -> String {
     let previous = if restored { "was put back" } else { "could not be put back" };
+    if message.starts_with(RESTART_REQUIRED) {
+        return format!("MiraServe asked for a restart to load the new configuration and the restart did not put it into service ({message}); the previous configuration {previous}");
+    }
     match message.strip_prefix(START_FAILED) {
         Some(why) => format!("MiraServe could not be started or reloaded ({why}); the new configuration had passed `miraserve check` — this is the service, not the configuration. The previous configuration {previous}"),
         None => format!("MiraServe did not accept the new configuration ({message}); the previous configuration {previous}"),
@@ -268,7 +278,7 @@ fn json_reload_error(stdout: &str) -> Option<String> {
     match (reloaded, outcome.as_deref()) {
         // The server runs its own file, not ours: never "applied".
         (_, Some("committed_running_config")) => Some(format!("MiraServe kept running a configuration that differs from the one written (committed_running_config): {}", errors.join("; "))),
-        (Some(false), _) => Some(format!("MiraServe refused the reload: {}", errors.join("; "))),
+        (Some(false), _) => Some(format!("{JSON_REFUSED} {}", errors.join("; "))),
         // Not acknowledged in time: worded as the text answer, so it is asked once more.
         (None, _) => Some("timed out after 20 s waiting for the server to report the reload; the signal was sent (outcome unknown)".to_owned()),
         _ => None,
@@ -300,14 +310,48 @@ pub enum ReloadFailure {
     /// cannot be reloaded by this version; restart it … No signal was sent"
     /// (e3ed56f): the binary was replaced under a running server.
     OlderServer,
+    /// "reload failed: restart required: …": the server cannot take this
+    /// reload until it is restarted (MiraServe 0.1.8/0.1.9: a file it
+    /// granted at start, such as `/etc/ca-certificates.conf` or
+    /// `/etc/hosts`, was replaced). The file passed `check`; it was not
+    /// judged bad.
+    RestartRequired,
     /// The server answered: it refused the file.
     Refused,
 }
 
-/// Which of the three a message of `miraserve reload` is.
+/// Whether a reload error is MiraServe's `restart required:` refusal: the
+/// text starts with it, after at most `error: ` and `MiraServe PID <n>
+/// reload failed: ` (the text answer) or this crate's `MiraServe refused the
+/// reload: ` (the JSON answer's `errors`). Anywhere else in a message — a
+/// path or a host name — it does not count.
+#[must_use]
+pub fn asks_for_restart(message: &str) -> bool {
+    let m = message.trim_start();
+    let m = m.strip_prefix(JSON_REFUSED).map_or(m, str::trim_start);
+    let m = m.strip_prefix("error:").map_or(m, str::trim_start);
+    let m = match m.strip_prefix("MiraServe PID ") {
+        Some(rest) => {
+            let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+            match rest[digits..].strip_prefix(" reload failed: ") {
+                Some(after) if digits > 0 => after,
+                _ => return false,
+            }
+        }
+        None => m,
+    };
+    m.starts_with("restart required:")
+}
+
+/// The start of a refused reload's error made from the JSON answer.
+const JSON_REFUSED: &str = "MiraServe refused the reload:";
+
+/// Which failure a message of `miraserve reload` is.
 #[must_use]
 pub fn reload_failure(message: &str) -> ReloadFailure {
-    if message.contains("was started by an older MiraServe") {
+    if asks_for_restart(message) {
+        ReloadFailure::RestartRequired
+    } else if message.contains("was started by an older MiraServe") {
         ReloadFailure::OlderServer
     } else if message.contains("has not reported that it is ready to reload") {
         ReloadFailure::NotReady
@@ -337,6 +381,11 @@ pub const NOT_RUNNING: &str = "MiraServe is not running (nothing holds its PID f
 /// an older MiraServe than the binary on disk: it has to be restarted, the
 /// file was not judged. Callers must not read it as "the file was refused".
 pub const RESTART_NEEDED: &str = "MiraServe has to be restarted (the running server is older than the installed binary); the configuration was not judged";
+
+/// The start of [`reload`]'s error when MiraServe refused the reload with
+/// `restart required:` (the server's own text follows). The file passed
+/// `check`; [`Applier::apply`] restarts once with it.
+pub const RESTART_REQUIRED: &str = "MiraServe refused the reload until it is restarted; the configuration passed the check";
 
 /// The text of [`reload`]'s error when the server never said it is ready.
 pub const NOT_READY: &str = "MiraServe did not report that it is ready to reload; the configuration was not judged";
@@ -395,6 +444,8 @@ fn server_predates_binary(reload_argv: &[String]) -> bool {
 ///   that it refused the file.
 /// - "started by an older MiraServe" (e3ed56f): the binary was replaced
 ///   under a running server. [`RESTART_NEEDED`]; the caller restarts.
+/// - "restart required:" as the reason of a refused reload:
+///   [`RESTART_REQUIRED`]; [`Applier::apply`] restarts once.
 /// - "has not reported that it is ready to reload" (17ec17b; `reload`
 ///   waited 30 s itself): [`RESTART_NEEDED`] when the running process
 ///   predates the binary, otherwise asked once more and then [`NOT_READY`].
@@ -424,7 +475,13 @@ fn reload_with(
                     continue;
                 }
                 Ok((None, _, _)) => return Err("MiraServe did not acknowledge the reload in time (asked twice)".to_owned()),
-                Ok((Some(false), _, errors)) => return Err(format!("MiraServe refused the reload: {}", errors.join("; "))),
+                Ok((Some(false), _, errors)) => {
+                    let message = format!("{JSON_REFUSED} {}", errors.join("; "));
+                    if asks_for_restart(&message) {
+                        return Err(format!("{RESTART_REQUIRED}: {message}"));
+                    }
+                    return Err(message);
+                }
                 Ok((Some(true), quarantined, _)) => {
                     if let Ok(mut q) = QUARANTINED.lock() {
                         *q = quarantined;
@@ -450,6 +507,7 @@ fn reload_with(
             ReloadFailure::StillStarting if started.elapsed() < STARTING_BUDGET => std::thread::sleep(starting_pause),
             ReloadFailure::Unknown if !asked_again_after_timeout => asked_again_after_timeout = true,
             ReloadFailure::OlderServer => return Err(format!("{RESTART_NEEDED}: {message}")),
+            ReloadFailure::RestartRequired => return Err(format!("{RESTART_REQUIRED}: {message}")),
             ReloadFailure::NotReady => {
                 if older_server() {
                     return Err(format!("{RESTART_NEEDED}: {message}"));
@@ -734,8 +792,11 @@ impl Applier {
     }
 
     /// One activation attempt: put `text` on disk, then restart (server not
-    /// running, or a start-only setting differs) or reload.
-    fn activate(&self, server: &ServerModel, kept: &[SiteModel], panel: &PanelPaths, text: &str) -> Result<Action, String> {
+    /// running, or a start-only setting differs) or reload. `on_request`: a
+    /// reload refused with `restart required:` is followed by ONE restart
+    /// with this file, confirmed by a reload of it (the server answers);
+    /// otherwise (the site hunt) that refusal is returned as it is.
+    fn activate(&self, server: &ServerModel, kept: &[SiteModel], panel: &PanelPaths, text: &str, on_request: bool) -> Result<Action, String> {
         let fingerprint = self.fingerprint(server, kept, panel);
         let stored = fs::read_to_string(self.state_path()).ok();
         let needs_restart = !self.is_active() || stored.as_deref().map(str::trim) != Some(fingerprint.as_str());
@@ -748,6 +809,17 @@ impl Applier {
             }
             self.restart()?;
         } else if let Err(message) = reload(&self.commands.reload, &self.config_path) {
+            if on_request && message.starts_with(RESTART_REQUIRED) && !self.commands.restart.is_empty() {
+                eprintln!("miraserve: {message}; restarting MiraServe once with the new configuration");
+                // `systemctl restart` returns once the process is forked: a
+                // reload of the same file is the proof that the new server
+                // runs and took it. Never a second restart here.
+                if let Err(e) = self.restart().and_then(|()| reload(&self.commands.reload, &self.config_path)) {
+                    return Err(format!("{message}; MiraServe was restarted once with the new configuration and does not run it: {e}"));
+                }
+                let _ = self.write_atomic(&self.state_path(), &fingerprint);
+                return Ok(Action::RestartedOnRequest);
+            }
             // No server took the PID file within the wait: it is down, the
             // file was never judged. Start it with the file — that is not
             // "the server refused the file", and nothing is rolled back.
@@ -776,7 +848,7 @@ impl Applier {
         const MAX_ATTEMPTS: usize = 48;
         let attempt = |sites: &[SiteModel]| -> Result<Action, String> {
             let text = render::render_config(server, sites, panel).map_err(|e| e.to_string())?.text;
-            self.activate(server, sites, panel, &text)
+            self.activate(server, sites, panel, &text, false)
         };
         let mut last_action = attempt(&[]).ok()?;
         let mut good: Vec<SiteModel> = Vec::new();
@@ -798,6 +870,9 @@ impl Applier {
                     good = candidate;
                     last_action = action;
                 }
+                // Not about a site: the hunt cannot help (and must not
+                // restart again).
+                Err(message) if message.starts_with(RESTART_REQUIRED) => return None,
                 Err(message) if group.len() == 1 => {
                     bad.push(SiteFailure { id: group[0].id.clone(), reasons: vec![format!("MiraServe could not load the site: {message}")] });
                 }
@@ -817,7 +892,7 @@ impl Applier {
         // on disk must be the good set.
         let text = render::render_config(server, &good, panel).ok()?.text;
         if fs::read_to_string(&self.config_path).ok().as_deref() != Some(text.as_str()) || !self.is_active() {
-            last_action = self.activate(server, &good, panel, &text).ok()?;
+            last_action = self.activate(server, &good, panel, &text, false).ok()?;
         }
         Some((good, bad, last_action))
     }
@@ -843,7 +918,7 @@ impl Applier {
             }
         }
 
-        let message = match self.activate(server, &kept, panel, &text) {
+        let message = match self.activate(server, &kept, panel, &text, true) {
             Ok(action) => return Ok(Outcome { action, rejected, sites_written, warnings }),
             Err(message) => message,
         };
@@ -861,7 +936,10 @@ impl Applier {
             let _ = fs::remove_file(self.state_path());
             return Err(ApplyError::NotReady(message));
         }
-        if let Some((good, bad, action)) = self.isolate(server, &kept, panel) {
+        // A `restart required:` refusal is not about a site: no hunt (it
+        // would restart again and again); the one restart was tried.
+        let isolated = if message.starts_with(RESTART_REQUIRED) { None } else { self.isolate(server, &kept, panel) };
+        if let Some((good, bad, action)) = isolated {
             rejected.extend(bad);
             let warnings = warnings.into_iter().filter(|w| good.iter().any(|g| g.id == w.id)).collect();
             return Ok(Outcome { action, rejected, sites_written: good.len(), warnings });
@@ -881,7 +959,12 @@ impl Applier {
             restored = if self.is_active() {
                 match reload(&self.commands.reload, &self.config_path) {
                     Ok(()) => true,
-                    Err(m) if (m.starts_with(NOT_RUNNING) || m.starts_with(RESTART_NEEDED)) && !self.commands.restart.is_empty() => self.restart().is_ok(),
+                    Err(m) if (m.starts_with(NOT_RUNNING) || m.starts_with(RESTART_NEEDED) || m.starts_with(RESTART_REQUIRED)) && !self.commands.restart.is_empty() => self.restart().is_ok(),
+                    // The server was restarted on request with the new
+                    // file and may still run it: whatever this reload
+                    // answered, only a restart makes it run the restored
+                    // file. (The second and last restart of this apply.)
+                    Err(_) if message.starts_with(RESTART_REQUIRED) && !self.commands.restart.is_empty() => self.restart().is_ok(),
                     Err(_) => false,
                 }
             } else {
@@ -955,5 +1038,65 @@ mod json_reload_tests {
         assert_eq!(json_reload(r#"{"outcome":"unknown"}"#).unwrap().0, None);
         assert!(json_reload_error(r#"{"outcome":"committed_running_config","errors":["differs"]}"#).unwrap().contains("committed_running_config"));
         assert_eq!(reload_failure(&json_reload_error(r#"{"outcome":"unknown"}"#).unwrap()), ReloadFailure::Unknown);
+    }
+
+    /// MiraServe 0.1.8/0.1.9 after an OS update replaced a file it granted
+    /// at start: every reload is refused with `restart required:`.
+    const VM: &str = "error: MiraServe PID 11562 reload failed: restart required: path(s) outside the startup Landlock policy: /etc/ca-certificates.conf; restart MiraServe, or list their parent under sandbox read-tree/socket-tree so later reloads are covered";
+
+    #[test]
+    fn a_refused_reload_that_asks_for_a_restart_is_recognised() {
+        // The text answer, exactly as seen on a VM, and the bare forms.
+        assert_eq!(reload_failure(VM), ReloadFailure::RestartRequired);
+        assert_eq!(reload_failure("restart required: path(s) outside the startup Landlock policy: /etc/hosts"), ReloadFailure::RestartRequired);
+        assert_eq!(reload_failure("restart required: path(s) outside the startup Landlock policy: /etc/resolv.conf"), ReloadFailure::RestartRequired);
+        assert_eq!(reload_failure("  error:   restart required: path(s) outside the startup Landlock policy: /opt/amira-solo/frontend"), ReloadFailure::RestartRequired);
+        // The JSON answer, as this crate words it.
+        let json = r#"{"outcome":"refused","errors":["restart required: path(s) outside the startup Landlock policy: /etc/ca-certificates.conf"]}"#;
+        let message = json_reload_error(json).unwrap();
+        assert!(message.starts_with("MiraServe refused the reload: restart required:"), "{message}");
+        assert_eq!(reload_failure(&message), ReloadFailure::RestartRequired);
+        // Only as the server's answer, never anywhere in a message.
+        assert_eq!(reload_failure("error: MiraServe PID 4242 reload failed: router error near 'restart required: x'"), ReloadFailure::Refused);
+        assert_eq!(reload_failure("error: MiraServe PID x reload failed: restart required: y"), ReloadFailure::Refused);
+        assert_eq!(reload_failure("error: MiraServe PID  reload failed: restart required: y"), ReloadFailure::Refused);
+        assert_eq!(reload_failure("MiraServe refused the reload: E301 cert missing"), ReloadFailure::Refused);
+        assert_eq!(reload_failure("error: MiraServe PID 4242 reload failed: router error"), ReloadFailure::Refused);
+        // The lines a SUCCESSFUL reload prints for start-only settings are
+        // another matter (restart_required, above): not a refusal.
+        assert!(!asks_for_restart("reloaded\nrestart required: server.listen"));
+        // The other failures keep their meaning.
+        assert_eq!(reload_failure("error: the running server (PID 4242) was started by an older MiraServe and cannot be reloaded by this version; restart it. No signal was sent"), ReloadFailure::OlderServer);
+    }
+
+    /// A reload command that answers from a list, one line per call.
+    fn scripted(answers: &[&str]) -> (tempfile::TempDir, Vec<String>, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("answers");
+        let log = dir.path().join("calls");
+        fs::write(&list, answers.join("\n") + "\n").unwrap();
+        let script = format!(
+            "echo reload >> '{log}'; line=$(head -n 1 '{list}'); [ $(wc -l < '{list}') -gt 1 ] && sed -i 1d '{list}'; [ \"$line\" = ok ] && exit 0; echo \"$line\" >&2; exit 1",
+            log = log.display(),
+            list = list.display()
+        );
+        (dir, vec!["sh".to_owned(), "-c".to_owned(), script, "sh".to_owned()], log)
+    }
+
+    #[test]
+    fn reload_reports_restart_required_without_asking_again() {
+        let (_dir, argv, log) = scripted(&[VM, "ok"]);
+        let err = reload_with(&argv, Path::new("/nonexistent.kdl"), std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, &|| false).unwrap_err();
+        assert!(err.starts_with(RESTART_REQUIRED) && err.contains("/etc/ca-certificates.conf"), "{err}");
+        assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1, "asked once");
+        // The JSON form (exit 0 with outcome refused).
+        let (_dir, mut argv, _) = scripted(&["ok"]);
+        argv[2] = r#"echo '{"outcome":"refused","errors":["restart required: path(s) outside the startup Landlock policy: /etc/hosts"]}'"#.to_owned();
+        let err = reload_with(&argv, Path::new("/nonexistent.kdl"), std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, &|| false).unwrap_err();
+        assert!(err.starts_with(RESTART_REQUIRED) && err.contains("/etc/hosts"), "{err}");
+        // Any other refusal stays as it was.
+        let (_dir, argv, _) = scripted(&["error: MiraServe PID 4242 reload failed: router error"]);
+        let err = reload_with(&argv, Path::new("/nonexistent.kdl"), std::time::Duration::ZERO, std::time::Duration::ZERO, std::time::Duration::ZERO, &|| false).unwrap_err();
+        assert_eq!(err, "error: MiraServe PID 4242 reload failed: router error");
     }
 }

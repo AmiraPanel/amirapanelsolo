@@ -10,9 +10,9 @@ by hand.
 
 ## Not built from this repository
 
-- **MiraServe 0.1.8**, the default web server of the release package: separate free software,
+- **MiraServe 0.1.9**, the default web server of the release package: separate free software,
   Apache-2.0 OR MIT. Source: https://github.com/MiraServe/miraserve; binaries and checksums:
-  https://miraserve.org/dl/v0.1.8/. Its licence files and third-party notices are in the package's
+  https://miraserve.org/dl/v0.1.9/. Its licence files and third-party notices are in the package's
   `miraserve/` folder.
 - **DB-IP Lite** IP geolocation and network data, downloaded by the panel at run time: CC BY 4.0,
   https://db-ip.com.

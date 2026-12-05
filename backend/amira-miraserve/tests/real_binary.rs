@@ -150,6 +150,115 @@ impl Fixture {
     }
 }
 
+/// After an OS update replaced a file MiraServe 0.1.8/0.1.9 granted at start
+/// (`/etc/ca-certificates.conf`), every reload is refused with `restart
+/// required:`. ONE restart with the new file (confirmed by a reload of it);
+/// when that does not work, the previous file goes back with one more
+/// restart and the caller gets an error. Never a hunt for a bad site, never
+/// a third restart.
+#[test]
+fn a_reload_refused_with_restart_required_restarts_once_with_the_new_file() {
+    use amira_miraserve::{reload_failure, ReloadFailure};
+    // Exactly as `miraserve reload` printed it on a VM.
+    const VM: &str = "error: MiraServe PID 11562 reload failed: restart required: path(s) outside the startup Landlock policy: /etc/ca-certificates.conf; restart MiraServe, or list their parent under sandbox read-tree/socket-tree so later reloads are covered";
+    assert_eq!(reload_failure(VM), ReloadFailure::RestartRequired);
+
+    let Some(bin) = miraserve() else { return };
+    // `answers`: what the reload command says, one line per call ("ok" = exit 0,
+    // the last line repeats); `restart_fails`: how many restarts fail (the
+    // service is down after a failed one).
+    let run = |answers: &[&str], restart_fails: u32, can_restart: bool| {
+        let f = Fixture::new(bin.clone());
+        let mut applier = f.applier(true);
+        applier.apply(&f.server(), &[f.static_site()], &f.panel(), false).expect("first apply");
+        let log = f.p("conf/calls.log");
+        let (list, fails, up) = (f.p("conf/answers"), f.p("conf/fails"), f.p("conf/up"));
+        fs::write(&list, answers.join("\n") + "\n").unwrap();
+        fs::write(&fails, format!("{restart_fails}\n")).unwrap();
+        fs::write(&up, "").unwrap();
+        let script = f.root.join("conf/reload.sh");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho reload >> {log}\nline=$(head -n 1 {list})\n[ $(wc -l < {list}) -gt 1 ] && sed -i 1d {list}\n[ \"$line\" = ok ] && exit 0\necho \"$line\" >&2\nexit 1\n"),
+        )
+        .unwrap();
+        applier.commands.reload = vec!["sh".to_owned(), script.to_string_lossy().into_owned()];
+        applier.commands.restart = if can_restart {
+            let line = format!("echo restart >> {log}; n=$(cat {fails}); if [ \"$n\" -gt 0 ]; then echo $((n-1)) > {fails}; rm -f {up}; echo 'Job for miraserve.service failed' >&2; exit 1; fi; touch {up}");
+            vec!["sh".to_owned(), "-c".to_owned(), line]
+        } else {
+            Vec::new()
+        };
+        applier.commands.is_active = vec!["test".to_owned(), "-f".to_owned(), up.clone()];
+        let before = fs::read_to_string(&applier.config_path).unwrap();
+        let count = |what: &str| f.calls().iter().filter(|c| *c == what).count();
+        let (restarts, reloads) = (count("restart"), count("reload"));
+        let result = applier.apply(&f.server(), &[f.static_site(), f.php_site()], &f.panel(), false);
+        let after = fs::read_to_string(&applier.config_path).unwrap();
+        (result, before, after, count("restart") - restarts, count("reload") - reloads)
+    };
+
+    // The restart works: the NEW file runs.
+    let (result, before, after, restarts, reloads) = run(&[VM, "ok"], 0, true);
+    let out = result.expect("applied by one restart");
+    assert_eq!(out.action, Action::RestartedOnRequest);
+    assert_eq!(out.rejected, vec![], "no site is blamed");
+    assert_ne!(after, before, "the new file stays");
+    assert_eq!((restarts, reloads), (1, 2), "refused, restart, the reload that confirms");
+
+    // The restart fails: the previous file goes back, one more restart
+    // brings the server up with it, and the caller gets an error.
+    let (result, before, after, restarts, reloads) = run(&[VM], 1, true);
+    let err = result.expect_err("the restart failed");
+    let text = err.to_string();
+    assert!(matches!(err, ApplyError::Activate { restored: true, blamed: None, .. }), "{text}");
+    assert!(text.contains("asked for a restart") && text.contains("/etc/ca-certificates.conf") && text.contains("was put back"), "{text}");
+    assert_eq!(after, before, "the previous file is back");
+    assert_eq!((restarts, reloads), (2, 1));
+
+    // Every reload, also the one after the restart, says "restart
+    // required": no loop — one restart with the new file, one with the
+    // previous one, then an error.
+    let (result, before, after, restarts, reloads) = run(&[VM], 0, true);
+    assert!(matches!(result, Err(ApplyError::Activate { restored: true, .. })), "{result:?}");
+    assert_eq!(after, before);
+    assert_eq!((restarts, reloads), (2, 3), "refused, confirm refused, the previous file's reload refused");
+
+    // The reload after the restart fails in another way, and so does the
+    // reload of the previous file: the server may still run the new file,
+    // so the previous one is brought up by the second restart.
+    let (result, before, after, restarts, reloads) = run(&[VM, "error: the server's status could not be read"], 0, true);
+    assert!(matches!(result, Err(ApplyError::Activate { restored: true, .. })), "{result:?}");
+    assert_eq!(after, before);
+    assert_eq!((restarts, reloads), (2, 3), "refused, confirm failed, the previous file's reload failed");
+
+    // No restart command: nothing to try; no hunt for a site either.
+    let (result, before, after, restarts, reloads) = run(&[VM], 0, false);
+    assert!(matches!(result, Err(ApplyError::Activate { restored: false, .. })), "{result:?}");
+    assert_eq!(after, before);
+    assert_eq!((restarts, reloads), (0, 2));
+}
+
+/// systemd-resolved's folder as one more read-tree (a server whose
+/// `/etc/resolv.conf` links into it): `check --strict --fs` takes it, with
+/// the socket tree and the writable folders disjoint from it.
+#[test]
+fn the_resolver_folder_passes_the_strict_filesystem_check() {
+    let Some(bin) = miraserve() else { return };
+    if !Path::new("/run/systemd/resolve").is_dir() {
+        eprintln!("SKIPPED: no /run/systemd/resolve on this machine");
+        return;
+    }
+    let f = Fixture::new(bin);
+    let mut server = f.server();
+    server.sandbox.read_trees.push("/run/systemd/resolve".to_owned());
+    let applier = f.applier(true);
+    let out = applier.apply(&server, &[f.static_site(), f.php_site()], &f.panel(), false).expect("accepted");
+    assert_eq!(out.rejected, vec![]);
+    let text = fs::read_to_string(&applier.config_path).unwrap();
+    assert!(text.lines().any(|l| l.trim_start().starts_with("read-tree") && l.contains("\"/run/systemd/resolve\"")), "{text}");
+}
+
 /// `miraserve reload` of afa5ea3 has three failures; the applier treats
 /// each as what it is. The reload command here is a script that answers
 /// from a list, one line per call (the real messages).

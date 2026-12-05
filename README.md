@@ -70,7 +70,7 @@ that also contains Solo Full, which stays locked without a license. Without a
 license it gives you exactly the Community feature set described here. To run
 only code from this repository, build it yourself (below).
 
-The release package installs **MiraServe 0.1.8** as the web server. MiraServe
+The release package installs **MiraServe 0.1.9** as the web server. MiraServe
 is separate free software (Apache-2.0 OR MIT), not built from this repository;
 see [docs/MIRASERVE.md](docs/MIRASERVE.md). To install Nginx instead, run the
 installer with `AMIRA_SOLO_WEB_SERVER=nginx`.
@@ -146,8 +146,8 @@ bash installer/solo/build-release.sh --skip-build --nginx-only
 
 MiraServe is not part of this repository. Build it from
 [github.com/MiraServe/miraserve](https://github.com/MiraServe/miraserve)
-(MiraServe 0.1.8), or download that release from
-[miraserve.org/dl/v0.1.8](https://miraserve.org/dl/v0.1.8/). Its licence files
+(MiraServe 0.1.9), or download that release from
+[miraserve.org/dl/v0.1.9](https://miraserve.org/dl/v0.1.9/). Its licence files
 (`LICENSE-APACHE`, `LICENSE-MIT`, `LICENSE-h2-MIT`, `THIRD-PARTY-LICENSES.md`)
 must lie next to the binary you pass to `--with-miraserve`; the package then
 carries them in its `miraserve/` folder. `build-release.sh` accepts only the

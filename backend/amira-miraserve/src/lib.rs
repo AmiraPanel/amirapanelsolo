@@ -23,7 +23,7 @@ pub mod kdl;
 pub mod model;
 pub mod render;
 
-pub use apply::{predates, reload_failure, Action, Applier, ApplyError, Commands, Outcome, ReloadFailure, SiteFailure};
+pub use apply::{asks_for_restart, predates, reload_failure, Action, Applier, ApplyError, Commands, Outcome, ReloadFailure, SiteFailure};
 pub use model::{
     AccessRule, BasicAuth, CondSubject, Guard, HeaderAction, HeaderChange, HeaderCond, HealthCheck, HostRedirect, HttpMode, LbPolicy, Limits, Listener, PanelPaths, Protocol, ProxyRoute, ProxySpec, RedirectRoute, RewriteAction, RewriteCond, RewriteRule, Sandbox, Seccomp, SecurityHeaders, ServerModel,
     SiteKind, SiteModel, StaticRoute, TlsPair, Upstream,
