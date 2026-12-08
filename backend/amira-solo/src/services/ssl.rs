@@ -345,6 +345,10 @@ pub async fn upload_ssl(
     let cert_path = format!("{cert_dir}/fullchain.pem");
     let key_path = format!("{cert_dir}/privkey.pem");
 
+    // Exclusive with the SSL renewer installing an issued pair here (it
+    // re-reads the row under this lock, after the commit below).
+    let folder_lock = letsencrypt::lock_cert_folder(&cert_path).await;
+
     sudo_write_file(&cert_path, fullchain.as_bytes())
         .await
         .map_err(|e| AppError::Io(format!("Failed to write certificate: {e}")))?;
@@ -356,6 +360,9 @@ pub async fn upload_ssl(
     letsencrypt::sudo_install_private_file(&key_path, req.private_key.as_bytes())
         .await
         .map_err(|e| AppError::Io(format!("Failed to write private key {key_path}: {e}")))?;
+    // Whatever issuance of ours was pending here is replaced: its markers
+    // must not make the renewer take this certificate for its own.
+    letsencrypt::clear_markers(&cert_path).await;
 
     // Update domain + insert certificate record in a transaction
     let mut tx = db.begin().await?;
@@ -401,6 +408,7 @@ pub async fn upload_ssl(
     .await?;
 
     tx.commit().await?;
+    drop(folder_lock);
     crate::services::mail_sni::sync_soon(db);
 
     // Regenerate Nginx server block with custom cert + existing PHP settings
@@ -487,6 +495,13 @@ pub async fn remove_ssl(db: &PgPool, domain_id: Uuid, paths: &PathsConfig) -> Re
     let account = crate::services::accounts::get_account(db, domain.account_id).await?;
     let username = account.system_username.as_deref().unwrap_or("amira");
 
+    // Exclusive with the SSL renewer installing an issued pair in the
+    // certificate's folder (it re-reads the row under this lock).
+    let folder_lock = match domain.ssl_cert_path.as_deref() {
+        Some(cert_path) => Some(letsencrypt::lock_cert_folder(cert_path).await),
+        None => None,
+    };
+
     // Update domain — clear SSL fields
     sqlx::query(
         r#"
@@ -504,6 +519,11 @@ pub async fn remove_ssl(db: &PgPool, domain_id: Uuid, paths: &PathsConfig) -> Re
     .bind(domain_id)
     .execute(db)
     .await?;
+    // No issuance of ours stays pending for a removed certificate.
+    if let Some(cert_path) = domain.ssl_cert_path.as_deref() {
+        letsencrypt::clear_markers(cert_path).await;
+    }
+    drop(folder_lock);
 
     // MiraServe variant: "what is not given is kept" would keep the
     // certificate; take it out of the record (the site then answers with

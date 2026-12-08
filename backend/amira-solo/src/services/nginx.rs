@@ -2049,6 +2049,20 @@ pub fn set_write_only(on: bool) {
     WRITE_ONLY.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// [`reload_nginx`], returning what the reload did: MiraServe's own outcome
+/// (copies, activation); for Nginx, activated unless only the file is
+/// written (a web server switch runs).
+pub async fn reload_nginx_with_outcome() -> Result<crate::services::webserver::miraserve::ApplyOutcome, AppError> {
+    if crate::services::webserver::is_miraserve() {
+        return crate::services::webserver::miraserve::reload_with_outcome().await;
+    }
+    if WRITE_ONLY.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(crate::services::webserver::miraserve::ApplyOutcome::default());
+    }
+    reload_nginx().await?;
+    Ok(crate::services::webserver::miraserve::ApplyOutcome::activated())
+}
+
 pub async fn reload_nginx() -> Result<(), AppError> {
     if crate::services::webserver::is_miraserve() {
         return crate::services::webserver::miraserve::reload().await;

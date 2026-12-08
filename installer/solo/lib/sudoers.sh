@@ -2939,24 +2939,38 @@ def native(prog, args):
         except OSError as e:
             if e.errno != errno.EXDEV:
                 raise
-            st = os.stat(sname, dir_fd=sdir, follow_symlinks=False)
-            if not stat.S_ISREG(st.st_mode):
-                die(f"refused: {src!r} is not a regular file and cannot cross filesystems")
-            # The copy is 0600 until the target's own owner and mode are set
-            # (apply_attrs, as after a rename), and both descriptors are
-            # closed.
-            s = os.open(sname, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=sdir)
+            # Across filesystems the destination is replaced whole or not at
+            # all, as by a rename: the source is copied into a new sibling
+            # of the destination (created exclusively, 0600 while written),
+            # which gets the source's owner and mode (what a rename keeps),
+            # is synced and renamed over the destination. The sibling goes
+            # on any failure; the source only once the rename is done.
+            s = os.open(sname, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=sdir)
+            # (A bounded name: the destination's own may already be 255 bytes.)
+            tmp = f".amira-mv-{os.urandom(8).hex()}.tmp"
+            renamed = False
             try:
-                d = os.open(dname, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=ddir)
+                sst = os.fstat(s)
+                if not stat.S_ISREG(sst.st_mode):
+                    die(f"refused: {src!r} is not a regular file and cannot cross filesystems")
+                d = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                            0o600, dir_fd=ddir)
                 try:
-                    regular_or_die(d, dst)
-                    os.fchmod(d, 0o600)
-                    os.ftruncate(d, 0)
                     copy_fd(s, d)
+                    os.fchown(d, sst.st_uid, sst.st_gid)
+                    os.fchmod(d, stat.S_IMODE(sst.st_mode) & ~SPECIAL_BITS)
+                    os.fsync(d)
                 finally:
                     os.close(d)
+                os.rename(tmp, dname, src_dir_fd=ddir, dst_dir_fd=ddir)
+                renamed = True
             finally:
                 os.close(s)
+                if not renamed:
+                    try:
+                        os.unlink(tmp, dir_fd=ddir)
+                    except FileNotFoundError:
+                        pass
             os.unlink(sname, dir_fd=sdir)
             apply_attrs(dst)
     elif prog == "find":

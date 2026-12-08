@@ -12,6 +12,41 @@ use tokio::io::AsyncWriteExt;
 
 const DOVECOT_TLS_DROPIN: &str = "/etc/dovecot/amira-tls.conf";
 const DOVECOT_MAIN_CONF: &str = "/etc/dovecot/dovecot.conf";
+const POSTFIX_MAIN_CF: &str = "/etc/postfix/main.cf";
+
+/// Whether a mail daemon is installed (its main configuration exists). An
+/// unreadable answer counts as installed.
+async fn installed(main_conf: &str) -> bool {
+    tokio::fs::try_exists(main_conf).await.unwrap_or(true)
+}
+
+/// Whether a unit is running (`systemctl is-active` needs no privileges).
+async fn active(unit: &str) -> bool {
+    tokio::process::Command::new("systemctl")
+        .args(["is-active", "--quiet", unit])
+        .status()
+        .await
+        .is_ok_and(|status| status.success())
+}
+
+/// What one daemon needs from a deploy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonStep {
+    /// Not installed: nothing to configure.
+    Skip,
+    /// Installed but stopped: configure; it reads the files when it starts.
+    Configure,
+    /// Running: configure and reload (a failed reload is an error).
+    ConfigureAndReload,
+}
+
+fn daemon_step(installed: bool, active: bool) -> DaemonStep {
+    match (installed, active) {
+        (false, _) => DaemonStep::Skip,
+        (true, false) => DaemonStep::Configure,
+        (true, true) => DaemonStep::ConfigureAndReload,
+    }
+}
 
 /// Write `content` to a root-owned path via `sudo tee` (whitelisted).
 async fn sudo_tee(dest: &str, content: &str, append: bool) -> Result<(), AppError> {
@@ -70,41 +105,53 @@ async fn run_sudo(args: &[&str]) -> Result<(), AppError> {
 /// daemons read TLS material as root at (re)load time, so the amira-owned
 /// 0600 private key stays private.
 pub async fn deploy_mail_tls(cert_path: &str, key_path: &str) -> Result<(), AppError> {
-    // Dovecot: drop-in that overrides the installer's self-signed defaults.
-    let dropin = format!(
-        "# Managed by Amira Solo — real mail TLS certificate (do not edit).\n\
-         ssl_cert = <{cert_path}\n\
-         ssl_key = <{key_path}\n"
-    );
-    sudo_tee(DOVECOT_TLS_DROPIN, &dropin, false).await?;
+    let dovecot = daemon_step(installed(DOVECOT_MAIN_CONF).await, active("dovecot").await);
+    let postfix = daemon_step(installed(POSTFIX_MAIN_CF).await, active("postfix").await);
 
-    // Ensure the main config includes the drop-in. New installs ship the
-    // include; older installs get it appended once (later settings win in
-    // Dovecot, so appending at the end is the correct override position).
-    let main_conf = tokio::fs::read_to_string(DOVECOT_MAIN_CONF)
-        .await
-        .unwrap_or_default();
-    if !main_conf.contains("amira-tls.conf") {
-        sudo_tee(
-            DOVECOT_MAIN_CONF,
-            "\n# Real mail TLS certificate override (managed by Amira Solo)\n!include_try /etc/dovecot/amira-tls.conf\n",
-            true,
-        )
+    if dovecot != DaemonStep::Skip {
+        // Dovecot: drop-in that overrides the installer's self-signed defaults.
+        let dropin = format!(
+            "# Managed by Amira Solo — real mail TLS certificate (do not edit).\n\
+             ssl_cert = <{cert_path}\n\
+             ssl_key = <{key_path}\n"
+        );
+        sudo_tee(DOVECOT_TLS_DROPIN, &dropin, false).await?;
+
+        // Ensure the main config includes the drop-in. New installs ship the
+        // include; older installs get it appended once (later settings win in
+        // Dovecot, so appending at the end is the correct override position).
+        let main_conf = tokio::fs::read_to_string(DOVECOT_MAIN_CONF)
+            .await
+            .unwrap_or_default();
+        if !main_conf.contains("amira-tls.conf") {
+            sudo_tee(
+                DOVECOT_MAIN_CONF,
+                "\n# Real mail TLS certificate override (managed by Amira Solo)\n!include_try /etc/dovecot/amira-tls.conf\n",
+                true,
+            )
+            .await?;
+        }
+    }
+
+    if postfix != DaemonStep::Skip {
+        // Postfix: postconf is whitelisted and idempotent.
+        run_sudo(&[
+            "postconf",
+            "-e",
+            &format!("smtpd_tls_cert_file = {cert_path}"),
+            &format!("smtpd_tls_key_file = {key_path}"),
+        ])
         .await?;
     }
 
-    // Postfix: postconf is whitelisted and idempotent.
-    run_sudo(&[
-        "postconf",
-        "-e",
-        &format!("smtpd_tls_cert_file = {cert_path}"),
-        &format!("smtpd_tls_key_file = {key_path}"),
-    ])
-    .await?;
-
-    run_sudo(&["/usr/bin/systemctl", "reload", "dovecot"]).await?;
-    run_sudo(&["/usr/bin/systemctl", "reload", "postfix"]).await?;
-    tracing::info!(%cert_path, "mail TLS certificate deployed to Dovecot + Postfix");
+    // A stopped daemon reads the files when it starts.
+    if dovecot == DaemonStep::ConfigureAndReload {
+        run_sudo(&["/usr/bin/systemctl", "reload", "dovecot"]).await?;
+    }
+    if postfix == DaemonStep::ConfigureAndReload {
+        run_sudo(&["/usr/bin/systemctl", "reload", "postfix"]).await?;
+    }
+    tracing::info!(%cert_path, ?dovecot, ?postfix, "mail TLS certificate deployed to Dovecot + Postfix");
     Ok(())
 }
 
@@ -203,7 +250,9 @@ pub async fn ensure_mail_tls(
     };
     let dovecot = current_dovecot_cert().await;
     let postfix = current_postfix_cert().await;
-    let up_to_date = dovecot == chosen.cert_path && postfix.as_deref() == Some(chosen.cert_path.as_str());
+    // A daemon that is not installed has nothing to be out of date with.
+    let up_to_date = (dovecot == chosen.cert_path || !installed(DOVECOT_MAIN_CONF).await)
+        && (postfix.as_deref() == Some(chosen.cert_path.as_str()) || !installed(POSTFIX_MAIN_CF).await);
     if !up_to_date || renewed {
         tracing::info!(hostname = %chosen.hostname, %dovecot, ?postfix, renewed, "Deploying mail TLS certificate");
         deploy_mail_tls(&chosen.cert_path, &chosen.key_path).await?;
@@ -223,6 +272,14 @@ pub async fn mail_client_hostname(cert_base_dir: &str, panel_hostname: &str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_daemon_is_configured_if_installed_and_reloaded_if_running() {
+        assert_eq!(daemon_step(false, false), DaemonStep::Skip);
+        assert_eq!(daemon_step(false, true), DaemonStep::Skip);
+        assert_eq!(daemon_step(true, false), DaemonStep::Configure);
+        assert_eq!(daemon_step(true, true), DaemonStep::ConfigureAndReload);
+    }
 
     #[test]
     fn mail_hostname_first_then_panel_hostname() {

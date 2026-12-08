@@ -616,8 +616,25 @@ pub struct SslConfig {
     pub acme_contact_email: Option<String>,
     #[serde(default = "default_renewal_interval")]
     pub renewal_check_interval_hours: u64,
+    /// Upper bound, in days, of how early a certificate renews: the lead is
+    /// a third of its lifetime, at most this many days (ssl_renewer).
     #[serde(default = "default_renewal_days")]
     pub renewal_days_before_expiry: u64,
+    /// Key type of the certificates the panel's ACME client orders.
+    #[serde(default)]
+    pub leaf_key_type: LeafKeyType,
+}
+
+/// `[ssl] leaf_key_type`: `"p384"` (default) or `"p256"`. Any other value
+/// fails config loading ("unknown variant ..., expected `p384` or `p256`").
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LeafKeyType {
+    /// ECDSA P-384 with SHA-384 (Let's Encrypt's recommendation).
+    #[default]
+    P384,
+    /// ECDSA P-256 with SHA-256 (the key type of earlier releases).
+    P256,
 }
 
 /// PowerDNS integration settings.
@@ -1031,6 +1048,25 @@ impl Config {
         }
 
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod ssl_config_tests {
+    use super::{LeafKeyType, SslConfig};
+
+    #[test]
+    fn leaf_key_type_defaults_to_p384_and_rejects_unknown_values() {
+        let parse = |extra: &str| toml::from_str::<SslConfig>(extra);
+        assert_eq!(parse("").unwrap().leaf_key_type, LeafKeyType::P384);
+        assert_eq!(parse("leaf_key_type = \"p384\"").unwrap().leaf_key_type, LeafKeyType::P384);
+        assert_eq!(parse("leaf_key_type = \"p256\"").unwrap().leaf_key_type, LeafKeyType::P256);
+        for bad in ["\"rsa\"", "\"P384\"", "\"\"", "384"] {
+            let error = parse(&format!("leaf_key_type = {bad}")).unwrap_err().to_string();
+            assert!(error.contains("leaf_key_type"), "{bad}: {error}");
+        }
+        let error = parse("leaf_key_type = \"rsa\"").unwrap_err().to_string();
+        assert!(error.contains("p384") && error.contains("p256"), "{error}");
     }
 }
 

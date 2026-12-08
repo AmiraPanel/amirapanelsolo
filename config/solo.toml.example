@@ -41,6 +41,15 @@ refresh_token_expiry = 604800    # 7 days
 # cert_base_dir = "/opt/amira-solo/ssl/certs"
 # acme_challenge_dir = "/opt/amira-solo/acme-challenges"
 # acme_contact_email = "admin@your-server.example.com"
+# renewal_check_interval_hours = 6
+# Upper bound: a certificate renews a third of its lifetime before it
+# expires, but never earlier than this many days (90-day certificate: 30
+# days; 45-day: 15; 6-day: 2). The CA's renewal window (ARI) can move it
+# earlier, never later.
+# renewal_days_before_expiry = 30
+# Key of the issued certificates: "p384" (ECDSA P-384, default) or "p256".
+# Takes effect at each certificate's next issue or renewal.
+# leaf_key_type = "p384"
 
 # ---------- DNS (PowerDNS) ----------
 [dns]

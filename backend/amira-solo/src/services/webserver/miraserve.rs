@@ -1726,6 +1726,49 @@ fn helper_name(pair: &TlsPair) -> Option<String> {
     (host_ok && pair.key == format!("{SSL_DIR}/certs/{name}/privkey.pem")).then(|| name.to_owned())
 }
 
+/// What one reload did, captured by that reload under the configuration
+/// lock: proof for the caller (the SSL renewer) that a certificate it wrote
+/// is live, without consulting any state another operation may change.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApplyOutcome {
+    /// This call activated a configuration: a real apply (not a dry run,
+    /// not write-only, not deferred, not held by a switch) that succeeded
+    /// with the panel's own site accepted.
+    pub activated: bool,
+    /// Source certificates (normalised paths) some consumer of which could
+    /// not get a copy in this apply: it kept its earlier copy.
+    pub copy_failed: std::collections::HashSet<String>,
+}
+
+impl ApplyOutcome {
+    /// A reload that is not MiraServe's (Nginx re-reads the files itself).
+    #[must_use]
+    pub fn activated() -> Self {
+        Self { activated: true, copy_failed: std::collections::HashSet::new() }
+    }
+
+    /// Whether the certificate at `cert_path` is what the web server now
+    /// serves for its consumers.
+    #[must_use]
+    pub fn loaded(&self, cert_path: &str) -> bool {
+        self.activated && !self.copy_failed.contains(&crate::sudo::normalize_path(cert_path))
+    }
+}
+
+/// The sources at least one consumer failed to copy, from one apply's
+/// (source, copied) results: a later consumer's success does not undo
+/// another's failure.
+fn failed_sources(results: &[(String, bool)]) -> Vec<String> {
+    let mut failed: Vec<String> = Vec::new();
+    for (source, copied) in results {
+        let source = crate::sudo::normalize_path(source);
+        if !copied && !failed.contains(&source) {
+            failed.push(source);
+        }
+    }
+    failed
+}
+
 async fn install_cert(rt: &Runtime, _site: &str, pair: &TlsPair) -> Result<TlsPair, String> {
     let done = &CERT_COPIES;
     if rt.cfg.run_as.is_empty() {
@@ -1768,12 +1811,18 @@ async fn install_cert(rt: &Runtime, _site: &str, pair: &TlsPair) -> Result<TlsPa
 /// placeholder), never the site: the returned lines say so in the panel.
 /// The second list: the certificates that could NOT be carried at all (the
 /// site, or the server's placeholder, would answer with another one). A
-/// conversion fails on any.
-async fn install_certs(rt: &Runtime, server: &mut ServerModel, sites: &mut [SiteModel]) -> (Vec<String>, Vec<String>) {
+/// conversion fails on any. The third: the source certificates some
+/// consumer could not get a copy of ([`failed_sources`]); nothing is
+/// published, the caller decides.
+async fn install_certs(rt: &Runtime, server: &mut ServerModel, sites: &mut [SiteModel]) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut warnings = Vec::new();
     let mut lost = Vec::new();
+    // (source, copied) of every consumer in this apply.
+    let mut results: Vec<(String, bool)> = Vec::new();
     if let Some(pair) = server.default_tls.clone() {
-        match install_cert(rt, "_default", &pair).await {
+        let installed = install_cert(rt, "_default", &pair).await;
+        results.push((pair.cert.clone(), installed.is_ok()));
+        match installed {
             Ok(copy) => server.default_tls = Some(copy),
             Err(why) => {
                 warnings.push(format!("the placeholder certificate could not be installed: {why}"));
@@ -1783,7 +1832,9 @@ async fn install_certs(rt: &Runtime, server: &mut ServerModel, sites: &mut [Site
     }
     for site in sites.iter_mut() {
         let Some(pair) = site.tls.clone() else { continue };
-        match install_cert(rt, &cert_name(&site.id), &pair).await {
+        let installed = install_cert(rt, &cert_name(&site.id), &pair).await;
+        results.push((pair.cert.clone(), installed.is_ok()));
+        match installed {
             Ok(copy) => site.tls = Some(copy),
             Err(why) => {
                 // The helper replaces a copy only with a pair it accepted,
@@ -1802,7 +1853,7 @@ async fn install_certs(rt: &Runtime, server: &mut ServerModel, sites: &mut [Site
             }
         }
     }
-    (warnings, lost)
+    (warnings, lost, failed_sources(&results))
 }
 
 fn apply_error(e: ApplyError) -> AppError {
@@ -1879,7 +1930,7 @@ fn refuse_unreadable(state: &State) -> Result<(), AppError> {
     )))
 }
 
-async fn run_apply(rt: &'static Runtime, force_reload: bool, dry_run: bool) -> Result<(), AppError> {
+async fn run_apply(rt: &'static Runtime, force_reload: bool, dry_run: bool) -> Result<ApplyOutcome, AppError> {
     // An apply is a change: the maintenance lock, shared. While a
     // switch runs the panel only writes the file (below) — that is the
     // panel's own start, not a change.
@@ -1895,7 +1946,7 @@ async fn run_apply(rt: &'static Runtime, force_reload: bool, dry_run: bool) -> R
     }
     let (mut server, mut sites, panel) = build(rt, &state, &trusted());
     let mut warnings = warnings;
-    let (cert_warnings, _) = install_certs(rt, &mut server, &mut sites).await;
+    let (cert_warnings, _, copy_failed) = install_certs(rt, &mut server, &mut sites).await;
     settle_carried(&mut sites);
     for w in &cert_warnings {
         tracing::error!("MiraServe: {w}");
@@ -2000,7 +2051,7 @@ async fn run_apply(rt: &'static Runtime, force_reload: bool, dry_run: bool) -> R
     if let Some(panel_failure) = rejected.iter().find(|r| r.id == PANEL_SITE) {
         return Err(AppError::SystemCommand(format!("MiraServe refused the panel's own site: {}", panel_failure.reasons.join("; "))));
     }
-    Ok(())
+    Ok(ApplyOutcome { activated: !dry_run && !write_only, copy_failed: copy_failed.into_iter().collect() })
 }
 
 // ── the `services::nginx` counterpart ───────────────────────────────────────
@@ -2730,7 +2781,7 @@ pub async fn remove_acme_hosts(hosts: &[String]) -> Result<(), AppError> {
 pub async fn test() -> Result<(), AppError> {
     let rt = rt()?;
     let _guard = config_lock().await?;
-    run_apply(rt, false, true).await
+    run_apply(rt, false, true).await.map(|_| ())
 }
 
 /// `nginx::reload_nginx`: write the file from the records and reload (the
@@ -2928,6 +2979,12 @@ where
 }
 
 pub async fn reload() -> Result<(), AppError> {
+    reload_with_outcome().await.map(|_| ())
+}
+
+/// [`reload`], returning what this reload did ([`ApplyOutcome`]): a
+/// deferred reload (upgrade in progress) did not activate anything.
+pub async fn reload_with_outcome() -> Result<ApplyOutcome, AppError> {
     let rt = rt()?;
     // Under the configuration lock: the decision and the apply.
     let _guard = config_lock().await?;
@@ -2946,7 +3003,7 @@ pub async fn reload() -> Result<(), AppError> {
                     Err(_) => GATE.deferred_done(),
                 }
             }
-            Ok(())
+            Ok(ApplyOutcome::default())
         }
         Decision::Apply => {
             refresh_error_pages(rt).await;
@@ -2965,7 +3022,7 @@ async fn reload_unfenced() -> Result<(), AppError> {
     refresh_error_pages(rt).await;
     let result = run_apply(rt, true, false).await;
     GATE.applied(result.is_ok());
-    result
+    result.map(|_| ())
 }
 
 /// Write the configuration file from the records without reloading or
@@ -2985,7 +3042,7 @@ pub async fn write_config() -> Result<Vec<String>, AppError> {
     // A site whose certificate cannot be carried would answer with the
     // placeholder after the switch while it had its own before: the
     // conversion fails and the switch rolls back.
-    let (_, lost) = install_certs(rt, &mut server, &mut sites).await;
+    let (_, lost, _) = install_certs(rt, &mut server, &mut sites).await;
     settle_carried(&mut sites);
     if !lost.is_empty() {
         return Err(AppError::SystemCommand(format!(
@@ -3050,6 +3107,44 @@ pub async fn proxy_ports() -> std::collections::HashMap<u16, String> {
         StoredKind::Proxy { port } => Some((port, s.domain)),
         StoredKind::Php { .. } => None,
     }).collect()
+}
+
+#[cfg(test)]
+mod copy_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_consumer_marks_its_source_for_the_whole_apply() {
+        let panel = "/opt/amira-solo/ssl/certs/panel.example/fullchain.pem".to_owned();
+        let site = "/opt/amira-solo/ssl/certs/site.example/fullchain.pem".to_owned();
+        // Panel copy fails, webmail (same source) succeeds: still failed.
+        let first = [(panel.clone(), false), (panel.clone(), true), (site.clone(), true)];
+        assert_eq!(failed_sources(&first), vec![panel.clone()]);
+        // Success first, failure second: the same.
+        assert_eq!(failed_sources(&[(panel.clone(), true), (format!("{panel}/"), false)]), vec![panel.clone()]);
+        // The next apply copies everything: nothing failed.
+        assert!(failed_sources(&[(panel.clone(), true), (panel.clone(), true), (site.clone(), true)]).is_empty());
+    }
+
+    #[test]
+    fn a_pair_is_loaded_only_by_an_activating_apply_that_copied_it() {
+        let panel = "/opt/amira-solo/ssl/certs/panel.example/fullchain.pem";
+        let site = "/opt/amira-solo/ssl/certs/site.example/fullchain.pem";
+        let outcome = |activated, failed: &[&str]| ApplyOutcome {
+            activated,
+            copy_failed: failed_sources(&failed.iter().map(|f| ((*f).to_owned(), false)).collect::<Vec<_>>()).into_iter().collect(),
+        };
+        // Not activated (dry run, write-only, deferred, held by a switch).
+        assert!(!outcome(false, &[]).loaded(site));
+        assert!(!ApplyOutcome::default().loaded(site));
+        // Its own copy failed (any spelling of the path).
+        assert!(!outcome(true, &[site]).loaded(site));
+        assert!(!outcome(true, &[site]).loaded("/opt/amira-solo/ssl/certs//site.example/fullchain.pem"));
+        // Another source failed: this one is loaded.
+        assert!(outcome(true, &[panel]).loaded(site));
+        assert!(outcome(true, &[]).loaded(site));
+        assert!(ApplyOutcome::activated().loaded(panel));
+    }
 }
 
 #[cfg(test)]
