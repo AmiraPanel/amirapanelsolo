@@ -87,6 +87,7 @@ impl Fixture {
             min_response_rate_bps: Some(16384),
             tls12: false,
             acme_webroot: None,
+            deny_list_exempt: None,
         }
     }
 

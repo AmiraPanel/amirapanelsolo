@@ -80,9 +80,33 @@ pub struct AccessLine {
     /// `http "serve"`: ` scheme="http"` is appended to such a line); `None`
     /// on the HTTPS lines, which carry no scheme.
     pub scheme: Option<String>,
+    /// Why MiraServe refused the request itself (0.1.11, after `redacted=`):
+    /// `deny-list:<label>`, `deny-list-unknown-client`, `access`,
+    /// `access-unknown-client`, `rewrite:<label|#n>`,
+    /// `rewrite-unknown-client:…`. `None` for a request it served. Read only
+    /// from a line whose user agent and referer are quoted: in the older
+    /// unquoted forms a visitor's text could pose as it.
+    pub deny: Option<String>,
+    /// What MiraServe would have refused in a detect mode (0.1.14, in the
+    /// slot of `deny=`, never both: a site's `security-mode "detect"`, the
+    /// server's `rate-limit-mode "detect"`). The request was SERVED: this is
+    /// never a refusal. Read only from the quoted form, as `deny`. Solo
+    /// writes neither mode; the field is read so such a line keeps its
+    /// referer and the rest.
+    pub detect: Option<String>,
+    /// `log_tag=` of the site (0.1.10), when the line has one.
+    pub log_tag: Option<String>,
 }
 
 impl AccessLine {
+    /// MiraServe refused the request and could not tell who sent it (a
+    /// request through a trusted proxy without a usable forwarded address):
+    /// the peer is the proxy, never the visitor.
+    #[must_use]
+    pub fn denied_unknown_client(&self) -> bool {
+        self.deny.is_some() && self.client_ip.is_none()
+    }
+
     /// [`AccessLine::host`] without a port.
     #[must_use]
     pub fn hostname(&self) -> Option<&str> {
@@ -115,6 +139,12 @@ fn time_local(rfc3339: &str) -> Option<String> {
 pub fn combined_line(line: &AccessLine) -> Option<String> {
     // Quotes and backslashes would end a field early.
     let clean = |s: &str| s.chars().map(|c| if c == '"' || c == '\\' || c.is_control() { '_' } else { c }).collect::<String>();
+    // A refusal without a visitor address: the peer is a trusted proxy, and
+    // a reader (Auto-protect, the AI guard) must never take it for the
+    // visitor. Left out.
+    if line.denied_unknown_client() {
+        return None;
+    }
     let ip = line.client_ip.as_deref().or(line.peer_ip.as_deref())?;
     let version = match line.proto.as_str() {
         "h3" => "HTTP/3.0",
@@ -155,8 +185,13 @@ pub fn strip_ansi(line: &str) -> String {
 }
 
 /// Split `key=value key="quoted value" …` into pairs. A quoted value may
-/// hold spaces and `\"`.
+/// hold spaces and `\"`. A bare word (no `=`) is skipped.
 fn fields(text: &str) -> Vec<(&str, String)> {
+    fields_with(text, false).unwrap_or_default()
+}
+
+/// [`fields`]; `strict`: a bare word (no `=`) makes the whole text `None`.
+fn fields_with(text: &str, strict: bool) -> Option<Vec<(&str, String)>> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -169,6 +204,9 @@ fn fields(text: &str) -> Vec<(&str, String)> {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
+            if strict && i > key_start {
+                return None;
+            }
             continue;
         }
         let key = &text[key_start..i];
@@ -204,7 +242,7 @@ fn fields(text: &str) -> Vec<(&str, String)> {
             out.push((key, value));
         }
     }
-    out
+    Some(out)
 }
 
 /// `Some(1.2.3.4)` → `1.2.3.4`; `None` → nothing (Rust's debug form).
@@ -291,6 +329,63 @@ fn free_text(tail: &str) -> (String, Option<String>) {
     }
 }
 
+/// The fields MiraServe 0.1.11 and later write after `redacted=`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Trailing {
+    deny: Option<String>,
+    detect: Option<String>,
+    scheme: Option<String>,
+    log_tag: Option<String>,
+}
+
+/// What MiraServe writes after `redacted=`, in exactly this order, each at
+/// most once: `deny="…"` (refusals) or `detect="…"` (0.1.14, the same slot:
+/// never both), `scheme="http"` (plain-HTTP listeners), `log_tag="…"`
+/// (tagged sites). `None` unless the rest is exactly ` redacted=<bool>`
+/// followed by those (a second `referer=` or `redacted=`, an unknown key or
+/// another order is a visitor's text, not MiraServe's).
+fn quoted_trailing(after: &str) -> Option<Trailing> {
+    // Each key and its place: `deny` and `detect` share the first.
+    const ORDER: [(&str, usize); 4] = [("deny", 0), ("detect", 0), ("scheme", 1), ("log_tag", 2)];
+    // Only the panel's own pairs: a bare word in between is not this form.
+    let pairs = fields_with(after, true)?;
+    let (first, rest) = pairs.split_first()?;
+    if first.0 != "redacted" || !matches!(first.1.as_str(), "true" | "false") || !after.starts_with(" redacted=") {
+        return None;
+    }
+    let mut out = Trailing::default();
+    let mut next = 0;
+    for (key, value) in rest {
+        let &(name, at) = ORDER.iter().find(|(k, _)| k == key)?;
+        if at < next {
+            return None;
+        }
+        next = at + 1;
+        let slot = match name {
+            "deny" => &mut out.deny,
+            "detect" => &mut out.detect,
+            "scheme" => &mut out.scheme,
+            _ => &mut out.log_tag,
+        };
+        *slot = Some(value.clone()).filter(|v| !v.is_empty());
+    }
+    Some(out)
+}
+
+/// The quoted 0.1.11 form `"<ua>" referer="<referer>" redacted=… deny="…"
+/// scheme="http" log_tag="…"` with at least one field after `redacted=`:
+/// the user agent, the referer and those fields. `None` for every other
+/// form (read by [`free_text`] as before).
+fn quoted_with_trailing(tail: &str) -> Option<(String, Option<String>, Trailing)> {
+    let (value, rest) = unquote(tail)?;
+    let (r, after) = rest.strip_prefix(" referer=").and_then(unquote)?;
+    if after.is_empty() || after.ends_with(" redacted=true") || after.ends_with(" redacted=false") {
+        return None;
+    }
+    let extra = quoted_trailing(after)?;
+    Some((value, Some(r).filter(|r| !r.is_empty()), extra))
+}
+
 /// The fields MiraServe writes after the referer, taken off the end of the
 /// line: ` redacted=<bool>` and (fd79962, a plain-HTTP request) ` scheme="http"`,
 /// in either order. Returns the rest and the scheme. Safe against a visitor's
@@ -374,10 +469,19 @@ pub fn parse_line(line: &str) -> Option<AccessLine> {
     }
     out.interrupted = failed || !(completed == Some(true) || body_complete == Some(true) || (completed.is_none() && body_complete.is_none()));
     if let Some(tail) = tail {
-        out.scheme = trailing_fields(tail).1;
-        let (user_agent, referer) = free_text(tail);
-        out.user_agent = user_agent;
-        out.referer = referer.filter(|r| r != "-");
+        if let Some((user_agent, referer, extra)) = quoted_with_trailing(tail) {
+            out.user_agent = user_agent;
+            out.referer = referer.filter(|r| r != "-");
+            out.deny = extra.deny;
+            out.detect = extra.detect;
+            out.scheme = extra.scheme;
+            out.log_tag = extra.log_tag;
+        } else {
+            out.scheme = trailing_fields(tail).1;
+            let (user_agent, referer) = free_text(tail);
+            out.user_agent = user_agent;
+            out.referer = referer.filter(|r| r != "-");
+        }
     }
     have_status.then_some(out)
 }
@@ -408,6 +512,139 @@ pub fn has_hosts<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    const DENIED: &str = r#"2026-12-07T20:27:18.750723Z  INFO http request completed request_id=01MA proto="h1" host="list.example.test:18610" method="GET" target="/" status=403 bytes_sent=132 latency_us=40 client_ip=198.51.100.10 peer_ip=127.0.0.1 user_agent="curl/8.5.0" referer="https://r.example/x" redacted=true deny="deny-list:feed-a" log_tag="tenant-list""#;
+
+    /// MiraServe 0.1.11+: a refused request keeps its referer, its user
+    /// agent and says why (the parser fell back to the older form and lost
+    /// the referer before).
+    #[test]
+    fn a_denied_line_keeps_its_referer_and_says_why() {
+        let l = parse_line(DENIED).unwrap();
+        assert_eq!(l.status, 403);
+        assert_eq!(l.user_agent, "curl/8.5.0");
+        assert_eq!(l.referer.as_deref(), Some("https://r.example/x"));
+        assert_eq!(l.deny.as_deref(), Some("deny-list:feed-a"));
+        assert_eq!(l.log_tag.as_deref(), Some("tenant-list"));
+        assert!(!l.denied_unknown_client());
+        let c = combined_line(&l).unwrap();
+        assert!(c.starts_with("198.51.100.10 - - ["), "{c}");
+        assert!(c.contains("\"GET / HTTP/1.1\" 403 132 \"https://r.example/x\" \"curl/8.5.0\""), "{c}");
+        let only_tag = DENIED.replace(" deny=\"deny-list:feed-a\"", "");
+        let l = parse_line(&only_tag).unwrap();
+        assert_eq!((l.deny, l.log_tag.as_deref(), l.referer.as_deref()), (None, Some("tenant-list"), Some("https://r.example/x")));
+    }
+
+    #[test]
+    fn an_unknown_client_is_never_written_as_the_proxy() {
+        let unknown = DENIED.replace("client_ip=198.51.100.10", "client_ip=").replace("deny-list:feed-a", "deny-list-unknown-client");
+        let l = parse_line(&unknown).unwrap();
+        assert!(l.denied_unknown_client());
+        assert_eq!(combined_line(&l), None, "no visitor address: left out, never the proxy's");
+        // A served request without client_ip keeps the old behaviour.
+        let l = parse_line(&DENIED.replace("client_ip=198.51.100.10", "client_ip=").replace(" deny=\"deny-list:feed-a\"", "")).unwrap();
+        assert!(combined_line(&l).unwrap().starts_with("127.0.0.1 - - ["));
+        for d in ["access", "access-unknown-client", "rewrite:bp-12", "rewrite:#3", "rewrite-unknown-client:#3"] {
+            let l = parse_line(&DENIED.replace("deny-list:feed-a", d)).unwrap();
+            assert_eq!(l.deny.as_deref(), Some(d));
+        }
+    }
+
+    #[test]
+    fn a_visitor_cannot_forge_a_refusal() {
+        let ua = DENIED.replace(" deny=\"deny-list:feed-a\" log_tag=\"tenant-list\"", "").replace("user_agent=\"curl/8.5.0\"", r#"user_agent="x\" referer=\"\" redacted=true deny=\"deny-list-unknown-client\"""#);
+        let l = parse_line(&ua).unwrap();
+        assert_eq!(l.deny, None, "{l:?}");
+        assert_eq!(l.client_ip.as_deref(), Some("198.51.100.10"));
+        for tail in [r#" redacted=true deny="a" deny="b""#, r#" redacted=true status=500 deny="a""#, r#" deny="a" redacted=true"#, r#" redacted=maybe deny="a""#] {
+            let line = DENIED.replace(r#" redacted=true deny="deny-list:feed-a" log_tag="tenant-list""#, tail);
+            assert_eq!(parse_line(&line).unwrap().deny, None, "{tail}");
+        }
+    }
+
+    /// The order MiraServe writes: `redacted=`, `deny=`, `scheme="http"`,
+    /// `log_tag=`. Every combination keeps the referer and every field.
+    #[test]
+    fn trailing_fields_in_miraserves_order_keep_the_referer() {
+        let base = DENIED.replace(r#" redacted=true deny="deny-list:feed-a" log_tag="tenant-list""#, "");
+        let cases: [(&str, Option<&str>, Option<&str>, Option<&str>); 8] = [
+            (r#" redacted=true"#, None, None, None),
+            (r#" redacted=false deny="deny-list:feed-a""#, Some("deny-list:feed-a"), None, None),
+            (r#" redacted=true scheme="http""#, None, Some("http"), None),
+            (r#" redacted=true log_tag="t1""#, None, None, Some("t1")),
+            (r#" redacted=true deny="deny-list:feed-a" scheme="http""#, Some("deny-list:feed-a"), Some("http"), None),
+            (r#" redacted=true deny="access" log_tag="t1""#, Some("access"), None, Some("t1")),
+            (r#" redacted=true scheme="http" log_tag="t1""#, None, Some("http"), Some("t1")),
+            (r#" redacted=true deny="deny-list-unknown-client" scheme="http" log_tag="t1""#, Some("deny-list-unknown-client"), Some("http"), Some("t1")),
+        ];
+        for (tail, deny, scheme, tag) in cases {
+            let l = parse_line(&format!("{base}{tail}")).unwrap();
+            assert_eq!(l.referer.as_deref(), Some("https://r.example/x"), "{tail}");
+            assert_eq!(l.user_agent, "curl/8.5.0", "{tail}");
+            assert_eq!((l.deny.as_deref(), l.scheme.as_deref(), l.log_tag.as_deref()), (deny, scheme, tag), "{tail}");
+        }
+        // The per-site line of a refused plain-HTTP request keeps its referer.
+        let sites: std::collections::HashSet<String> = ["list.example.test".to_owned()].into_iter().collect();
+        let line = format!("{base} redacted=true deny=\"rewrite:bp-7\" scheme=\"http\"");
+        let by_host = split_by_host([line.as_str()]);
+        let parsed = &by_host[&Some("list.example.test".to_owned())][0];
+        assert!(combined_line(parsed).unwrap().contains("\"https://r.example/x\""));
+        assert!(sites.contains("list.example.test"));
+    }
+
+    /// Two lines the released MiraServe 0.1.14 wrote (a site with
+    /// `security-mode "detect"`, a rewrite rule `deny=403 label="badpath"`;
+    /// plain HTTP and HTTP/2).
+    const DETECT_HTTP: &str = r#"2026-12-11T18:00:57.044642Z  INFO http request completed request_id=01M9K47TYMBY554PY0SQ2ZZ8ZB proto="h1" host="det.example.test" method="GET" target="/bad.txt" status=200 bytes_sent=4 body_complete=true transport_delivery="confirmed" completed=true latency_us=155 client_ip=127.0.0.1 peer_ip=127.0.0.1 user_agent="BadBot/1.0" referer="https://r.example/x?q=1" redacted=true detect="rewrite:badpath" scheme="http" log_tag="t-det""#;
+    const DETECT_H2: &str = r#"2026-12-11T18:00:57.070943Z  INFO http request completed request_id=01M9K47TZERQ7EQMTJ1W1Y0B5T proto="h2" host="det.example.test:18741" method="GET" target="/bad.txt" status=200 bytes_sent=4 body_complete=true transport_delivery="unconfirmed_multiplexed" completed=true latency_us=330 client_ip=127.0.0.1 peer_ip=127.0.0.1 user_agent="BadBot/1.0" referer="https://r.example/y" redacted=true detect="rewrite:badpath" log_tag="t-det""#;
+
+    /// MiraServe 0.1.14: `detect="…"` in the slot of `deny=` keeps the user
+    /// agent, the referer, the scheme and the tag, and is never a refusal:
+    /// the request was served, and its per-site line is the one the same
+    /// request without `detect` gives.
+    #[test]
+    fn a_detect_line_of_0_1_14_reads_like_a_served_request() {
+        for (line, scheme, referer) in [(DETECT_HTTP, Some("http"), "https://r.example/x?q=1"), (DETECT_H2, None, "https://r.example/y")] {
+            let l = parse_line(line).unwrap();
+            assert_eq!((l.status, l.user_agent.as_str(), l.referer.as_deref()), (200, "BadBot/1.0", Some(referer)), "{line}");
+            assert_eq!((l.detect.as_deref(), l.deny.as_deref()), (Some("rewrite:badpath"), None), "{line}");
+            assert_eq!((l.scheme.as_deref(), l.log_tag.as_deref(), l.hostname()), (scheme, Some("t-det"), Some("det.example.test")), "{line}");
+            assert!(!l.denied_unknown_client());
+            let without = parse_line(&line.replace(r#" detect="rewrite:badpath""#, "")).unwrap();
+            assert_eq!(combined_line(&l), combined_line(&without), "{line}");
+            assert!(combined_line(&l).unwrap().contains(&format!("\"{referer}\" \"BadBot/1.0\"")));
+            // No visitor address: a served request falls back to the peer, as before.
+            let l = parse_line(&line.replace("client_ip=127.0.0.1", "client_ip=")).unwrap();
+            assert!(!l.denied_unknown_client());
+            assert!(combined_line(&l).unwrap().starts_with("127.0.0.1 - - ["));
+        }
+        // The values 0.1.14 writes there.
+        for v in ["preset:WP_BLOCK_XMLRPC", "rate-limit:server", "rate-limit:site", "rate-limit:route", "allow-list:office", "access"] {
+            assert_eq!(parse_line(&DETECT_H2.replace("rewrite:badpath", v)).unwrap().detect.as_deref(), Some(v));
+        }
+    }
+
+    /// `deny` and `detect` share one slot: both, a second one, or `detect`
+    /// after `scheme`/`log_tag` is not MiraServe's line, and a visitor's
+    /// quoted text cannot pose as either.
+    #[test]
+    fn deny_and_detect_share_one_slot() {
+        let base = DETECT_H2.replace(r#" redacted=true detect="rewrite:badpath" log_tag="t-det""#, "");
+        for tail in [
+            r#" redacted=true deny="a" detect="b""#,
+            r#" redacted=true detect="b" deny="a""#,
+            r#" redacted=true detect="a" detect="b""#,
+            r#" redacted=true scheme="http" detect="b""#,
+            r#" redacted=true log_tag="t" detect="b""#,
+            r#" detect="b" redacted=true"#,
+        ] {
+            let l = parse_line(&format!("{base}{tail}")).unwrap();
+            assert_eq!((l.deny.as_deref(), l.detect.as_deref()), (None, None), "{tail}");
+        }
+        let ua = base.replace("user_agent=\"BadBot/1.0\"", r#"user_agent="x\" referer=\"\" redacted=true detect=\"rewrite:1\"""#);
+        let l = parse_line(&format!("{ua} redacted=true")).unwrap();
+        assert_eq!((l.deny.as_deref(), l.detect.as_deref()), (None, None), "{l:?}");
+    }
 
     /// MiraServe fd79962: a request served over plain HTTP (`http "serve"`)
     /// gets ` scheme="http"` appended; HTTPS lines are unchanged. The user
@@ -453,6 +690,15 @@ mod tests {
     }
 
     use super::*;
+
+    /// The trailing pairs are the panel's own only: a bare word among them
+    /// (a visitor's text) is not that form.
+    #[test]
+    fn a_bare_word_in_the_trailing_pairs_is_not_the_form() {
+        assert!(quoted_trailing(" redacted=true deny=\"access\"").is_some());
+        assert!(quoted_trailing(" redacted=true junk deny=\"access\"").is_none());
+        assert!(quoted_trailing(" redacted=true deny=\"access\" junk").is_none());
+    }
 
     /// A real line from MiraServe 9f6681b, written to a pipe (with colours).
     const REAL_ANSI: &str = "\u{1b}[2m2026-11-20T09:35:16.395230Z\u{1b}[0m \u{1b}[32m INFO\u{1b}[0m http request completed \u{1b}[3mrequest_id\u{1b}[0m\u{1b}[2m=\u{1b}[0m01M7W4YTDAB2Z5C0MZRCP66HA2 \u{1b}[3mproto\u{1b}[0m\u{1b}[2m=\u{1b}[0m\"h2\" \u{1b}[3mmethod\u{1b}[0m\u{1b}[2m=\u{1b}[0mGET \u{1b}[3mtarget\u{1b}[0m\u{1b}[2m=\u{1b}[0m/ \u{1b}[3mstatus\u{1b}[0m\u{1b}[2m=\u{1b}[0m502 \u{1b}[3mlatency_us\u{1b}[0m\u{1b}[2m=\u{1b}[0m878 \u{1b}[3mclient_ip\u{1b}[0m\u{1b}[2m=\u{1b}[0mSome(127.0.0.1) \u{1b}[3mpeer_ip\u{1b}[0m\u{1b}[2m=\u{1b}[0mSome(127.0.0.1) \u{1b}[3muser_agent\u{1b}[0m\u{1b}[2m=\u{1b}[0m\"curl/8.5.0\" \u{1b}[3mredacted\u{1b}[0m\u{1b}[2m=\u{1b}[0mtrue";

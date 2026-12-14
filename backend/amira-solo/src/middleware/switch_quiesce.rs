@@ -26,6 +26,18 @@ pub fn blocks(method: &Method, path: &str, switching: bool) -> bool {
     switching && !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) && path.starts_with("/api/") && !ALWAYS.iter().any(|p| path.starts_with(p))
 }
 
+/// A request to `/api/v1/admin/…` that carries no `Authorization: Bearer`
+/// (every route there requires one). Pure.
+#[must_use]
+pub fn unauthenticated_admin_request(request: &Request) -> bool {
+    request.uri().path().starts_with("/api/v1/admin/")
+        && !request
+            .headers()
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer ") && v.len() > "Bearer ".len())
+}
+
 /// The MCP endpoint (the `/mcp` route nested under `/api/v1`).
 const MCP_PATH: &str = "/api/v1/mcp";
 /// The largest MCP body looked at during a switch (the route's own limit).
@@ -54,6 +66,12 @@ pub async fn refuse_during_switch(request: Request, next: Next) -> Response {
 async fn gate(request: Request, next: Next, switching: fn() -> bool) -> Response {
     if !blocks(request.method(), request.uri().path(), true) {
         return next.run(request).await;
+    }
+    // A request to an administrator route without any credentials is
+    // answered as the auth layer answers it (401), never with the switch's
+    // 423 (which would tell a signed-out caller what the server is doing).
+    if unauthenticated_admin_request(&request) {
+        return (StatusCode::UNAUTHORIZED, axum::Json(serde_json::json!({ "error": "missing or malformed authorization header" }))).into_response();
     }
     // The switch's lock file is held: refused at once — except the MCP call
     // that follows the switch (web_server_switch action=status).
@@ -214,5 +232,20 @@ mod tests {
             assert_eq!(post("/api/v1/mcp", body).await.unwrap().status().as_u16(), 423);
         }
         assert_eq!(post("/api/v1/domains", status).await.unwrap().status().as_u16(), 423, "the status body on another path does not pass");
+    }
+
+    #[test]
+    fn a_signed_out_admin_request_is_401_not_423() {
+        let req = |auth: Option<&str>, path: &str| {
+            let mut b = axum::http::Request::builder().method("POST").uri(path);
+            if let Some(a) = auth {
+                b = b.header("authorization", a);
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        assert!(super::unauthenticated_admin_request(&req(None, "/api/v1/admin/server/web-server/switch")));
+        assert!(super::unauthenticated_admin_request(&req(Some("Bearer "), "/api/v1/admin/x")));
+        assert!(!super::unauthenticated_admin_request(&req(Some("Bearer abc"), "/api/v1/admin/x")));
+        assert!(!super::unauthenticated_admin_request(&req(None, "/api/v1/webhooks/git/1")), "public routes stay quiesced");
     }
 }

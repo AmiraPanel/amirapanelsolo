@@ -57,6 +57,7 @@ pub mod hotlink;
 pub mod local_addrs;
 pub mod local_proxy;
 pub mod installer_guard;
+pub mod ip_filters;
 pub mod ipdb;
 pub mod laravel;
 pub mod letsencrypt;

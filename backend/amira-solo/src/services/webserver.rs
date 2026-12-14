@@ -386,8 +386,8 @@ pub const UNSUPPORTED: &[(&str, &str, &str)] = &[
     ("force_https", "Turning HTTPS redirection off", "a plain-HTTP site listener; port 80 always redirects to HTTPS"),
     ("directory_privacy", "Password-protected folders", "HTTP Basic auth per route"),
     ("cache", "Page cache", "a response cache"),
-    ("ip_rules", "IP block list and country rules", "allow/deny by client address per site or server"),
-    ("bot_protection", "Bot protection rules", "request rules by User-Agent / rate per site (only `rate-limit` exists)"),
+    ("ip_rules", "IP block list and country rules", "address lists (`deny-list`, MiraServe 0.1.11 or later)"),
+    ("bot_protection", "Bot protection rules", "address lists and labelled refusal rules (`deny-list`, MiraServe 0.1.11 or later)"),
     ("custom_config", "Custom web server snippets", "there is no include and no free-form directive"),
     ("waf", "Web application firewall (ModSecurity)", "a WAF engine or an external filter hook"),
     ("php_ini", "Per-site PHP settings from the web server", "FastCGI params per route (PHP_VALUE); pool-level settings still work"),
@@ -457,6 +457,16 @@ pub fn no_site_error_log(server: WebServer) -> Option<&'static str> {
     }
 }
 
+/// MiraServe serves and could not be asked what it supports (its probe
+/// failed): a change that must reach the web server at once is refused
+/// before anything is stored (503, try again). Nginx: never.
+pub fn refuse_while_probe_failed() -> Result<(), AppError> {
+    if current() == WebServer::MiraServe {
+        miraserve::refuse_unknown_features()?;
+    }
+    Ok(())
+}
+
 /// What the frontend needs to adapt: `GET /api/v1/web-server`.
 #[must_use]
 pub fn describe() -> serde_json::Value {
@@ -464,10 +474,24 @@ pub fn describe() -> serde_json::Value {
     // MiraServe 0.1.0+ (owner decision for 1.29): the whole-site password
     // and the IP block lists are served — their pages are not greyed then.
     let uses = if server == WebServer::MiraServe { miraserve::uses() } else { amira_miraserve::features::Features::default() };
+    // MiraServe could not be asked what it supports (its probe failed): not
+    // "not supported" — the pages stay (removals are kept and applied when
+    // it answers) and say so.
+    // (`uses()` above asked already: not a second probe.) Reported whatever
+    // `deny_lists` says — no configuration is written while it lasts; the
+    // pages of the lists stay only when lists are wanted.
+    let probe_failed = server == WebServer::MiraServe && miraserve::probe_failed();
+    let lists_unknown = server == WebServer::MiraServe && miraserve::lists_unknown_seen();
     let unsupported: Vec<serde_json::Value> = if server == WebServer::MiraServe {
         UNSUPPORTED
             .iter()
-            .filter(|(key, _, _)| !(*key == "directory_privacy" && uses.basic_auth) && !(*key == "ip_rules" && uses.access) && !(*key == "force_https" && uses.http_serve))
+            .filter(|(key, _, _)| {
+                !(*key == "directory_privacy" && uses.basic_auth)
+                    && !(*key == "ip_rules" && (uses.deny_list || (uses.access && !miraserve::lists_switched_off())))
+                    && !(*key == "bot_protection" && uses.deny_list)
+                    && !(lists_unknown && matches!(*key, "ip_rules" | "bot_protection"))
+                    && !(*key == "force_https" && uses.http_serve)
+            })
             .map(|(key, name, needs)| serde_json::json!({ "key": key, "name": name, "needs": needs }))
             .collect()
     } else {
@@ -483,6 +507,21 @@ pub fn describe() -> serde_json::Value {
         // MiraServe 0.1.3 (`http "serve"`): a site's HTTPS redirect can be
         // turned off — the domain page shows its switch only then.
         "plain_http": server == WebServer::MiraServe && uses.http_serve,
+        // A switch between the web servers runs (every page says so; changes
+        // are refused with 423 meanwhile).
+        "switching": switch_in_progress(),
+        // MiraServe 0.1.11+ (`deny-list`): the IP blocklists and Bot
+        // Protection's rules are enforced as address lists and refusal
+        // rules; "allow" rules by User-Agent / Referer / path and a
+        // website's own "allow" address rule are refused there.
+        "address_lists": server == WebServer::MiraServe && uses.deny_list,
+        // The probe failed (see above): changes are kept and applied when
+        // MiraServe answers; new rules are refused meanwhile.
+        "probe_failed": probe_failed,
+        // MiraServe before that, with `access`: the blocklists that are on
+        // stay enforced, but they cannot be changed.
+        "blocklists_read_only": server == WebServer::MiraServe && uses.access && !uses.deny_list && !miraserve::lists_switched_off(),
+        "rules_not_enforced": if server == WebServer::MiraServe { crate::services::ip_filters::not_enforced() } else { Vec::new() },
         "rejected_sites": if server == WebServer::MiraServe { miraserve::last_rejected() } else { Vec::new() },
         "site_warnings": if server == WebServer::MiraServe { miraserve::last_warnings() } else { Vec::new() },
     })
@@ -561,6 +600,11 @@ mod tests {
         assert_eq!(ms.web.miraserve.config_path, "/etc/miraserve/conf/miraserve.kdl");
         assert!(ms.web.miraserve.landlock);
         assert!(toml::from_str::<Probe>("[web]\nserver = \"apache\"\n").is_err());
+        // The kill switch kept on Nginx by a switch (switch-webserver.sh
+        // sw_toml_put_lists_off): Nginx, and the switch is read.
+        let kept: Probe = toml::from_str("[panel]\nport = 3080\n\n[web.miraserve]\n# Address lists switched off (kept across web server switches).\ndeny_lists = false\n").unwrap();
+        assert_eq!(kept.web.server, WebServerKind::Nginx);
+        assert!(!kept.web.miraserve.deny_lists);
     }
 
     #[test]

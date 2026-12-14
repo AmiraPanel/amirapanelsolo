@@ -116,6 +116,14 @@ const RESERVED_V6: [(u128, u8); 5] = [
     (0xff00 << 112, 8),     // ff00::/8 (multicast)
 ];
 
+/// `s` in canonical form when it is a public range that may be blocked
+/// (not wider than /8 or /16, no reserved range); `None` otherwise.
+#[must_use]
+pub fn blockable(s: &str) -> Option<String> {
+    let (net, prefix) = parse_cidr(s)?;
+    is_blockable(net, prefix).then(|| format_cidr(net, prefix))
+}
+
 /// Whether `net/prefix` is a public range that may be blocked: not too
 /// broad and not overlapping any reserved range.
 fn is_blockable(net: IpAddr, prefix: u8) -> bool {
@@ -210,15 +218,17 @@ pub struct RefreshOutcome {
     pub skipped: usize,
 }
 
-/// Download a blocklist from its `source_url`, parse IPs/CIDRs, and replace
-/// all existing entries for that blocklist in the database.
-///
-/// The caller loads the merged list into nginx with `web_guard::apply`.
-pub async fn refresh_blocklist(
-    db: &PgPool,
-    http_client: &reqwest::Client,
-    blocklist_id: i64,
-) -> Result<RefreshOutcome, AppError> {
+/// A blocklist feed downloaded and parsed, not stored yet.
+#[derive(Debug)]
+pub struct Downloaded {
+    pub name: String,
+    pub parsed: ParsedList,
+}
+
+/// Download a blocklist from its `source_url` and parse its IPs/CIDRs.
+/// Nothing is stored: [`store_entries`] does that once the caller has
+/// checked the new set (`web_guard::refresh_feed`).
+pub async fn download_feed(db: &PgPool, blocklist_id: i64) -> Result<Downloaded, AppError> {
     // Fetch the blocklist metadata.
     let blocklist = sqlx::query_as::<_, IpBlocklist>(
         r#"
@@ -235,7 +245,6 @@ pub async fn refresh_blocklist(
 
     // Download the feed. A failed download keeps the previous entries. No
     // redirect or DNS answer may lead it to an internal address.
-    let _ = http_client;
     let client = crate::services::net_guard::admin_url_client(&blocklist.source_url, std::time::Duration::from_secs(120))
         .await
         .map_err(AppError::Validation)?;
@@ -295,7 +304,15 @@ pub async fn refresh_blocklist(
         );
     }
 
+    Ok(Downloaded { name: blocklist.name, parsed })
+}
+
+/// Replace all entries of a blocklist with `entries` (one transaction) and
+/// stamp it updated. The caller has checked the set and holds the change
+/// lock (`web_guard::refresh_feed`).
+pub async fn store_entries(db: &PgPool, blocklist_id: i64, name: &str, parsed: ParsedList) -> Result<RefreshOutcome, AppError> {
     let count = i32::try_from(parsed.entries.len()).unwrap_or(i32::MAX);
+    let skipped = parsed.skipped;
     let (cidrs, categories): (Vec<String>, Vec<Option<String>>) =
         parsed.entries.into_iter().unzip();
 
@@ -335,18 +352,9 @@ pub async fn refresh_blocklist(
 
     tx.commit().await?;
 
-    tracing::info!(
-        blocklist_id,
-        name = blocklist.name,
-        count,
-        skipped = parsed.skipped,
-        "refreshed IP blocklist"
-    );
+    tracing::info!(blocklist_id, name, count, skipped, "refreshed IP blocklist");
 
-    Ok(RefreshOutcome {
-        entries: count,
-        skipped: parsed.skipped,
-    })
+    Ok(RefreshOutcome { entries: count, skipped })
 }
 
 // ---------------------------------------------------------------------------
@@ -451,6 +459,18 @@ pub async fn list_blocklists(db: &PgPool) -> Result<Vec<IpBlocklist>, AppError> 
     .await?;
 
     Ok(rows)
+}
+
+/// One IP blocklist source.
+pub async fn get_blocklist(db: &PgPool, id: i64) -> Result<IpBlocklist, AppError> {
+    sqlx::query_as::<_, IpBlocklist>(
+        "SELECT id, name, source_url, is_active, entries_count, last_updated, update_frequency_hours, created_at \
+         FROM ip_blocklists WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::NotFound)
 }
 
 /// Create a new IP blocklist source.

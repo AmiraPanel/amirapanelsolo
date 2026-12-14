@@ -43,6 +43,7 @@ fn files_have_the_applier_mode_whatever_the_umask() {
         min_response_rate_bps: None,
         tls12: false,
         acme_webroot: None,
+        deny_list_exempt: None,
     };
     let site = SiteModel::new("a.test", vec!["a.test".into()], SiteKind::Static { root: dir.path().join("www").display().to_string(), spa_fallback: false });
     fs::create_dir(dir.path().join("www")).unwrap();

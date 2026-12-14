@@ -153,6 +153,9 @@ pub async fn request_ssl(
     dns: Option<&DnsConfig>,
     auto_renew: bool,
 ) -> Result<SslStatus, AppError> {
+    // MiraServe could not be asked what it supports: nothing is stored that
+    // the web server could not load now (refused, try again).
+    crate::services::webserver::refuse_while_probe_failed()?;
     // Get domain from DB
     let domain = crate::services::domains::get_domain(db, domain_id).await?;
     let account = crate::services::accounts::get_account(db, domain.account_id).await?;
@@ -160,7 +163,9 @@ pub async fn request_ssl(
 
     // Ensure Nginx is up-to-date before ACME challenge — if the server block was
     // just created, Nginx may not be serving it yet.
-    let _ = nginx::reload_nginx().await;
+    if let Err(e) = nginx::reload_nginx().await {
+        tracing::warn!(error = %e, "web server reload before the certificate request failed");
+    }
 
     // Issue certificate via ACME
     let names = certificate_names(&domain.domain, dns).await;
@@ -240,7 +245,14 @@ pub async fn request_ssl(
     }
 
     // Reload Nginx
-    let _ = nginx::reload_nginx().await;
+    if let Err(e) = nginx::reload_nginx().await {
+        tracing::error!(error = %e, "the certificate was issued: the web server did not reload");
+        // MiraServe: said, not hidden (an apply a failed probe stopped is
+        // owed and made again every minute). Nginx: as before.
+        if crate::services::webserver::is_miraserve() {
+            return Err(AppError::SystemCommand(format!("The certificate was issued, but the web server has not loaded the change yet: {e}")));
+        }
+    }
     crate::services::webserver::ensure_site_served(&domain.domain)?;
 
     let days = (result.valid_until - Utc::now()).num_days();
@@ -301,6 +313,9 @@ pub async fn upload_ssl(
     cert_base_dir: &str,
     auto_renew: bool,
 ) -> Result<SslStatus, AppError> {
+    // MiraServe could not be asked what it supports: nothing is stored that
+    // the web server could not load now (refused, try again).
+    crate::services::webserver::refuse_while_probe_failed()?;
     let domain = crate::services::domains::get_domain(db, domain_id).await?;
     let account = crate::services::accounts::get_account(db, domain.account_id).await?;
     let username = account.system_username.as_deref().unwrap_or("amira");
@@ -429,7 +444,14 @@ pub async fn upload_ssl(
         return Err(AppError::SystemCommand(format!("The certificate was saved but the web server could not load it: {e}")));
     }
 
-    let _ = nginx::reload_nginx().await;
+    if let Err(e) = nginx::reload_nginx().await {
+        tracing::error!(error = %e, "the certificate was saved: the web server did not reload");
+        // MiraServe: said, not hidden (an apply a failed probe stopped is
+        // owed and made again every minute). Nginx: as before.
+        if crate::services::webserver::is_miraserve() {
+            return Err(AppError::SystemCommand(format!("The certificate was saved, but the web server has not loaded the change yet: {e}")));
+        }
+    }
     crate::services::webserver::ensure_site_served(&domain.domain)?;
 
     let days = (valid_until - Utc::now()).num_days();
@@ -491,6 +513,9 @@ pub async fn list_all_certificates(db: &PgPool) -> Result<Vec<SslDashboardEntry>
 
 /// Remove SSL from a domain (revert to panel defaults).
 pub async fn remove_ssl(db: &PgPool, domain_id: Uuid, paths: &PathsConfig) -> Result<(), AppError> {
+    // MiraServe could not be asked what it supports: nothing is stored that
+    // the web server could not load now (refused, try again).
+    crate::services::webserver::refuse_while_probe_failed()?;
     let domain = crate::services::domains::get_domain(db, domain_id).await?;
     let account = crate::services::accounts::get_account(db, domain.account_id).await?;
     let username = account.system_username.as_deref().unwrap_or("amira");
@@ -549,8 +574,17 @@ pub async fn remove_ssl(db: &PgPool, domain_id: Uuid, paths: &PathsConfig) -> Re
         return Err(AppError::SystemCommand(format!("The web server configuration could not be updated: {e}")));
     }
 
-    let _ = nginx::reload_nginx().await;
+    // The mail server's certificates follow before the reload, as after a
+    // request or an upload.
     crate::services::mail_sni::sync_soon(db);
+    if let Err(e) = nginx::reload_nginx().await {
+        tracing::error!(error = %e, "the certificate was removed: the web server did not reload");
+        // MiraServe: said, not hidden (an apply a failed probe stopped is
+        // owed and made again every minute). Nginx: as before.
+        if crate::services::webserver::is_miraserve() {
+            return Err(AppError::SystemCommand(format!("The certificate was removed, but the web server has not applied the change yet: {e}")));
+        }
+    }
 
     Ok(())
 }

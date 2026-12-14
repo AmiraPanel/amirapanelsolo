@@ -115,9 +115,9 @@ pub(crate) fn extract_ip(req: &Request<Body>) -> String {
 /// Extract the client IP address for **display and logging** purposes (and,
 /// through [`extract_ip`], rate limiting and the admin IP allowlist).
 ///
-/// See [`crate::services::real_ip`]: behind nginx the peer is loopback and
-/// the client is nginx's own `X-Real-IP` (it overwrites a client's), else the
-/// LAST `X-Forwarded-For` hop (nginx appends its peer to a client's list);
+/// See [`crate::services::real_ip`]: behind the web server the peer is
+/// loopback and the client is the LAST `X-Forwarded-For` hop (Nginx and
+/// MiraServe append their peer to a client's list; `X-Real-IP` is not read);
 /// `CF-Connecting-IP` counts only from Cloudflare's addresses (or cloudflared
 /// on loopback while a tunnel is set up). A direct (non-loopback) peer is
 /// used as is. The previous rule took the FIRST `X-Forwarded-For` entry

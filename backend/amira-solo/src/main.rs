@@ -49,6 +49,17 @@ enum Cli {
     /// (services::webserver::foreign). Read only; the switch to MiraServe
     /// refuses while there are any.
     WebserverForeignFiles,
+    /// `webserver rule-losses`: the IP block lists / Bot Protection rules a
+    /// switch to MiraServe with address lists (0.1.11+) would not carry
+    /// over, one line each (services::ip_filters). Read only.
+    /// The target: MiraServe (no argument, or `miraserve`) or `nginx`.
+    WebserverRuleLosses(crate::services::webserver::WebServer),
+    /// `webserver probe-identity [nginx|miraserve]`: the visitor address the
+    /// probes of a switch to that web server (none: an upgrade, the same
+    /// server) claim, or nothing (`services::ip_filters::probe_identity`).
+    /// Exit 3: an address is needed but a stored block covers it — the run
+    /// must not start. Run by switch-webserver.sh and upgrade.sh.
+    WebserverProbeIdentity(Option<crate::services::webserver::WebServer>),
     /// `webserver import-htaccess <site> <file> [--dry-run]` (root): convert
     /// one .htaccess file for a site with the panel's own converter and
     /// store the result as "Convert .htaccess" does. The free edition has
@@ -108,6 +119,11 @@ fn parse_cli(args: &[String]) -> Cli {
             (Some("convert"), Some("nginx"), 3) => Cli::WebserverConvert(crate::services::webserver::WebServer::Nginx),
             (Some("convert"), Some("miraserve"), 3) => Cli::WebserverConvert(crate::services::webserver::WebServer::MiraServe),
             (Some("foreign-files"), None, 2) => Cli::WebserverForeignFiles,
+            (Some("rule-losses"), None, 2) | (Some("rule-losses"), Some("miraserve"), 3) => Cli::WebserverRuleLosses(crate::services::webserver::WebServer::MiraServe),
+            (Some("rule-losses"), Some("nginx"), 3) => Cli::WebserverRuleLosses(crate::services::webserver::WebServer::Nginx),
+            (Some("probe-identity"), None, 2) => Cli::WebserverProbeIdentity(None),
+            (Some("probe-identity"), Some("nginx"), 3) => Cli::WebserverProbeIdentity(Some(crate::services::webserver::WebServer::Nginx)),
+            (Some("probe-identity"), Some("miraserve"), 3) => Cli::WebserverProbeIdentity(Some(crate::services::webserver::WebServer::MiraServe)),
             (Some("import-htaccess"), Some(site), 4 | 5) if !site.starts_with('-') => {
                 let file = args[3].clone();
                 match args.get(4).map(String::as_str) {
@@ -131,7 +147,7 @@ fn parse_cli(args: &[String]) -> Cli {
                 }
                 Cli::WebserverRewriteSnippets { site, dry_run }
             }
-            _ => Cli::Unknown("webserver: use 'webserver convert nginx|miraserve', 'webserver foreign-files', 'webserver import-htaccess <site> <file> [--dry-run]' or 'webserver rewrite-snippets [--site <domain>] [--dry-run]'".to_owned()),
+            _ => Cli::Unknown("webserver: use 'webserver convert nginx|miraserve', 'webserver foreign-files', 'webserver rule-losses', 'webserver import-htaccess <site> <file> [--dry-run]' or 'webserver rewrite-snippets [--site <domain>] [--dry-run]'".to_owned()),
         },
         Some("migrate-app-env") if args.len() == 1 => Cli::MigrateAppEnv,
         Some("suspend-marks") if args.len() == 1 => Cli::SuspendMarks,
@@ -209,8 +225,37 @@ fn remember_web_writer_context(config: &Config, pool: &sqlx::PgPool) {
 
 /// `amira-solo webserver convert <target>`: see `services::webserver::switch`.
 /// Prints one line per site; `Ok(false)` when a site could not be converted.
+/// The panel's names and port the switch will write to `[web.miraserve]`
+/// once the conversion succeeds (`AMIRA_SWITCH_PANEL_HOSTS`: comma
+/// separated; `AMIRA_SWITCH_PANEL_PORT`). The conversion writes the panel
+/// site with them, so MiraServe answers the panel by its addresses from its
+/// first request. Values already in solo.toml are replaced only by non-empty
+/// ones; a port that is not a number is ignored.
+fn apply_switch_panel_env(cfg: &mut crate::config::MiraserveConfig, hosts: Option<&str>, port: Option<&str>) {
+    let names: Vec<String> = hosts
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && h.len() <= 255 && !h.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\'))
+        .map(str::to_owned)
+        .collect();
+    if !names.is_empty() {
+        cfg.panel_hosts = names;
+    }
+    if let Some(p) = port.and_then(|p| p.trim().parse::<u16>().ok()).filter(|p| *p != 0) {
+        cfg.panel_port = Some(p);
+    }
+}
+
 async fn run_webserver_convert(target: crate::services::webserver::WebServer) -> Result<bool, Box<dyn std::error::Error>> {
-    let config = Config::load(Path::new(config_path()))?;
+    let mut config = Config::load(Path::new(config_path()))?;
+    if target == crate::services::webserver::WebServer::MiraServe {
+        apply_switch_panel_env(
+            &mut config.web.miraserve,
+            std::env::var("AMIRA_SWITCH_PANEL_HOSTS").ok().as_deref(),
+            std::env::var("AMIRA_SWITCH_PANEL_PORT").ok().as_deref(),
+        );
+    }
     crate::services::webserver::init_as(target, &config);
     // Run by the switch, which holds the maintenance lock exclusively.
     crate::services::maintenance::set_switch_child();
@@ -227,6 +272,10 @@ async fn run_webserver_convert(target: crate::services::webserver::WebServer) ->
     }
     let pool = PgPoolOptions::new().max_connections(2).connect(&config.database.url).await?;
     crate::services::webserver::set_db(pool.clone());
+    // The proxies the web server trusts (Cloudflare's ranges, loopback while
+    // a tunnel is set up), as the panel has them: the converted MiraServe
+    // configuration names them from its first request.
+    crate::services::real_ip::reload(&pool).await;
     // Nginx files go through the root helper's config-put, which needs each
     // site's account, ports and id from the database.
     remember_web_writer_context(&config, &pool);
@@ -258,6 +307,58 @@ async fn run_webserver_foreign_files() -> Result<(), Box<dyn std::error::Error>>
         println!("{}", f.line());
     }
     Ok(())
+}
+
+/// `amira-solo webserver rule-losses`: see `services::ip_filters::not_carried_lines`.
+/// Prints one line per rule; nothing when every rule is carried over.
+/// `rule-losses nginx`: the rules Nginx would leave out
+/// (`services::bot_protection::nginx_losses`).
+async fn run_webserver_rule_losses(target: crate::services::webserver::WebServer) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(Path::new(config_path()))?;
+    let pool = PgPoolOptions::new().max_connections(1).connect(&config.database.url).await?;
+    let lines = match target {
+        crate::services::webserver::WebServer::MiraServe => crate::services::ip_filters::not_carried_lines(&pool).await?,
+        crate::services::webserver::WebServer::Nginx => crate::services::bot_protection::nginx_losses(&pool).await?,
+    };
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `amira-solo webserver probe-identity [nginx|miraserve]`: see
+/// [`Cli::WebserverProbeIdentity`]. Prints the address or nothing.
+/// `Ok(Err(why))`: no address may be used (exit 3).
+async fn run_webserver_probe_identity(target: Option<crate::services::webserver::WebServer>) -> Result<Result<(), String>, Box<dyn std::error::Error>> {
+    use crate::services::webserver::WebServer;
+    let config = Config::load(Path::new(config_path()))?;
+    let current = match config.web.server {
+        crate::config::WebServerKind::Nginx => WebServer::Nginx,
+        crate::config::WebServerKind::Miraserve => WebServer::MiraServe,
+    };
+    // Neither server is MiraServe (an upgrade on Nginx, for one): no
+    // visitor address, and no database asked.
+    if current != WebServer::MiraServe && target.unwrap_or(current) != WebServer::MiraServe {
+        return Ok(Ok(()));
+    }
+    // What the running MiraServe configuration says (nothing on Nginx).
+    let live = if current == WebServer::MiraServe {
+        match std::fs::read_to_string(&config.web.miraserve.config_path) {
+            Ok(text) => crate::services::ip_filters::probe_needs(&text),
+            Err(e) => return Err(format!("{}: {e}", config.web.miraserve.config_path).into()),
+        }
+    } else {
+        crate::services::ip_filters::ProbeNeeds::default()
+    };
+    let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(std::time::Duration::from_secs(10)).connect(&config.database.url).await?;
+    Ok(match crate::services::ip_filters::probe_identity(&pool, current, target.unwrap_or(current), live).await {
+        Ok(Some(address)) => {
+            println!("{address}");
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+        Err(why) => Err(why),
+    })
 }
 
 /// `amira-solo webserver rewrite-snippets [--site <domain>] [--dry-run]`
@@ -471,6 +572,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
+        Cli::WebserverProbeIdentity(target) => match run_webserver_probe_identity(target).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(why)) => {
+                eprintln!("amira-solo: {why}");
+                std::process::exit(3);
+            }
+            Err(e) => {
+                eprintln!("amira-solo: webserver probe-identity failed: {e}");
+                std::process::exit(1);
+            }
+        },
+        Cli::WebserverRuleLosses(target) => {
+            if let Err(e) = run_webserver_rule_losses(target).await {
+                eprintln!("amira-solo: webserver rule-losses failed: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Cli::WebserverImportHtaccess { site, file, dry_run } => {
             tracing_subscriber::fmt()
                 .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")))
@@ -570,6 +689,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("database connection pool established");
 
     crate::services::webserver::set_db(db.clone());
+    // The proxies the web server trusts (Cloudflare's ranges, loopback while
+    // a tunnel is set up), before any task can write MiraServe's
+    // configuration: the first apply at start names them as they are.
+    crate::services::real_ip::reload(&db).await;
 
     let addr: SocketAddr = format!("{}:{}", config.server.host, config.server.port)
         .parse()
@@ -756,6 +879,28 @@ async fn shutdown_signal() {
 mod cli_tests {
     use super::*;
 
+    /// The switch's panel names reach the converted panel site; empty or
+    /// unusable values keep what solo.toml has.
+    #[test]
+    fn switch_panel_env_sets_names_and_port() {
+        let mut cfg = crate::config::MiraserveConfig::default();
+        apply_switch_panel_env(&mut cfg, Some("192.168.1.69, [2001:db8::4],panel.example.com,"), Some("3080"));
+        assert_eq!(cfg.panel_hosts, vec!["192.168.1.69", "[2001:db8::4]", "panel.example.com"]);
+        assert_eq!(cfg.panel_port, Some(3080));
+
+        let mut kept = crate::config::MiraserveConfig::default();
+        kept.panel_hosts = vec!["203.0.113.7".into()];
+        kept.panel_port = Some(8443);
+        apply_switch_panel_env(&mut kept, Some(""), Some("x"));
+        apply_switch_panel_env(&mut kept, None, Some("0"));
+        assert_eq!(kept.panel_hosts, vec!["203.0.113.7"]);
+        assert_eq!(kept.panel_port, Some(8443));
+
+        let mut odd = crate::config::MiraserveConfig::default();
+        apply_switch_panel_env(&mut odd, Some("a b,\"q\",ok.example"), None);
+        assert_eq!(odd.panel_hosts, vec!["ok.example"]);
+    }
+
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -892,6 +1037,14 @@ mod cli_tests {
     #[test]
     fn foreign_files_takes_no_arguments() {
         assert_eq!(parse_cli(&args(&["webserver", "foreign-files"])), Cli::WebserverForeignFiles);
+        assert_eq!(parse_cli(&args(&["webserver", "rule-losses"])), Cli::WebserverRuleLosses(crate::services::webserver::WebServer::MiraServe));
+        assert_eq!(parse_cli(&args(&["webserver", "rule-losses", "miraserve"])), Cli::WebserverRuleLosses(crate::services::webserver::WebServer::MiraServe));
+        assert_eq!(parse_cli(&args(&["webserver", "rule-losses", "nginx"])), Cli::WebserverRuleLosses(crate::services::webserver::WebServer::Nginx));
+        assert!(matches!(parse_cli(&args(&["webserver", "rule-losses", "x"])), Cli::Unknown(_)));
+        assert_eq!(parse_cli(&args(&["webserver", "probe-identity"])), Cli::WebserverProbeIdentity(None));
+        assert_eq!(parse_cli(&args(&["webserver", "probe-identity", "nginx"])), Cli::WebserverProbeIdentity(Some(crate::services::webserver::WebServer::Nginx)));
+        assert_eq!(parse_cli(&args(&["webserver", "probe-identity", "miraserve"])), Cli::WebserverProbeIdentity(Some(crate::services::webserver::WebServer::MiraServe)));
+        assert!(matches!(parse_cli(&args(&["webserver", "probe-identity", "x"])), Cli::Unknown(_)));
         assert_eq!(parse_cli(&args(&["webserver", "rewrite-snippets"])), Cli::WebserverRewriteSnippets { site: None, dry_run: false });
         assert_eq!(
             parse_cli(&args(&["webserver", "rewrite-snippets", "--site", "a.example", "--dry-run"])),

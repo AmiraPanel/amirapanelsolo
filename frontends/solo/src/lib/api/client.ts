@@ -134,6 +134,11 @@ class ApiClient {
 		if (!response.ok) {
 			const err: ApiError = await response.json().catch(() => ({ error: 'Unknown error' }));
 			this.handlePolicyCode(err.code);
+			// A change refused because a web server switch runs: every page
+			// shows the switch notice (the caller still gets the error).
+			if (response.status === 423 && typeof window !== 'undefined') {
+				window.dispatchEvent(new CustomEvent('amira:switch-running'));
+			}
 			throw new ApiRequestError(err.error, response.status, err.code);
 		}
 

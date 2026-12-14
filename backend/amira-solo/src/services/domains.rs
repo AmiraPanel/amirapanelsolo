@@ -548,6 +548,8 @@ pub async fn create_domain(
 
     // A certificate as soon as DNS points here (no "Request SSL" needed).
     crate::services::auto_ssl::domain_created(domain.id);
+    // An alias carries its parent's per-site Bot Protection rules.
+    crate::services::web_guard::sites_changed(db, paths).await;
 
     let mut domain = domain;
     domain.web_server_notice = web_server_notice;
@@ -1071,6 +1073,8 @@ async fn delete_domain_inner(
         }
     }
 
+    // The site's per-site rules are gone; a surviving alias loses what it carried from it.
+    crate::services::web_guard::sites_changed(db, paths).await;
     Ok(notes)
 }
 

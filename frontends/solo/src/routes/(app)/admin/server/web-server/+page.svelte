@@ -15,7 +15,9 @@
 		type WebServerSwitchStatus,
 		type SwitchJob
 	} from '$lib/api/server';
-	import { getWebServer } from '$lib/stores/web-server';
+	import { getWebServer, WEB_SERVER_EVENT, type WebServerInfo } from '$lib/stores/web-server';
+	import { goto } from '$app/navigation';
+	import { ApiRequestError } from '$lib/api/client';
 	import {
 		ArrowLeftRight,
 		RefreshCw,
@@ -34,6 +36,19 @@
 	const STUCK_AFTER_S = 20 * 60;
 
 	let status = $state<WebServerSwitchStatus | null>(null);
+	/** MiraServe could not be asked what it supports (from the web-server answer). */
+	let probeFailed = $state(false);
+	$effect(() => {
+		getWebServer(true)
+			.then((i) => (probeFailed = i.server === 'miraserve' && !!i.probe_failed))
+			.catch(() => {});
+		const onInfo = (e: Event) => {
+			const i = (e as CustomEvent<WebServerInfo>).detail;
+			if (i) probeFailed = i.server === 'miraserve' && !!i.probe_failed;
+		};
+		window.addEventListener(WEB_SERVER_EVENT, onInfo);
+		return () => window.removeEventListener(WEB_SERVER_EVENT, onInfo);
+	});
 	let loading = $state(true);
 	let loadError = $state<string | null>(null);
 	let refreshing = $state(false);
@@ -41,7 +56,8 @@
 
 	// While a switch runs: the page polls and tolerates failed requests (the
 	// panel restarts in the middle of the switch).
-	let following = $state<{ since: number; target: string } | null>(null);
+	// `known`: `since` is the job's own start (else when this page began to follow).
+	let following = $state<{ since: number; target: string; known: boolean } | null>(null);
 	let failedPolls = $state(0);
 	let waitedSeconds = $state(0);
 	let pollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -60,8 +76,15 @@
 		try {
 			status = await webServerSwitchApi.status();
 			loadError = null;
-			if (status.running && !following) follow(status.target_label);
+			// Only a job that is running gives the start (never a finished one's).
+			if (status.running && !following) follow(status.target_label, status.last_job?.state === 'running' ? status.last_job.started_at : null);
 		} catch (err) {
+			// Only an administrator switches the web server: anyone else is
+			// taken to the start page, not shown an error.
+			if (err instanceof ApiRequestError && err.status === 403) {
+				goto('/', { replaceState: true });
+				return;
+			}
 			loadError = err instanceof Error ? err.message : 'Unknown error';
 		} finally {
 			loading = false;
@@ -75,10 +98,13 @@
 		refreshing = false;
 	}
 
-	function follow(target: string) {
-		following = { since: Date.now(), target };
+	/** `startedAt`: when the job started (the counter then survives a reload). */
+	function follow(target: string, startedAt: string | null = null) {
+		const t = startedAt ? Date.parse(startedAt) : NaN;
+		const known = Number.isFinite(t);
+		following = { since: known ? Math.min(t, Date.now()) : Date.now(), target, known };
 		failedPolls = 0;
-		waitedSeconds = 0;
+		waitedSeconds = Math.max(0, Math.round((Date.now() - following.since) / 1000));
 		finished = null;
 		if (pollTimer) clearTimeout(pollTimer);
 		pollTimer = setTimeout(poll, POLL_MS);
@@ -96,19 +122,30 @@
 			status = now;
 			failedPolls = 0;
 			const job = now.last_job;
+			// The running job's own start, once the panel knows it.
+			if (!f.known && job?.state === 'running' && job.started_at) {
+				const t = Date.parse(job.started_at);
+				if (Number.isFinite(t)) {
+					f.since = Math.min(t, Date.now());
+					f.known = true;
+					waitedSeconds = Math.max(0, Math.round((Date.now() - f.since) / 1000));
+				}
+			}
 			if (!now.running && job && job.state !== 'running') {
 				following = null;
 				finished = job;
 				logOpen = job.state !== 'switched';
 				announce(job);
-				// The panel greys features by its web server: ask again.
-				getWebServer(true);
+				// The panel greys features by its web server: ask again (the
+				// layout's banner follows the answer).
+				getWebServer(true).catch(() => {});
 				return;
 			}
 			if (!now.running && now.job_interrupted) {
 				following = null;
 				finished = job;
 				logOpen = true;
+				getWebServer(true).catch(() => {});
 				toast.error('The switch stopped without a result', { description: 'Look at the log below.' });
 				return;
 			}
@@ -181,10 +218,12 @@
 		try {
 			await webServerSwitchApi.start(target);
 			follow(status.target_label);
+			getWebServer(true).catch(() => {});
 		} catch (err) {
 			if (isSwitchRunning(err)) {
 				toast.info('A switch is already running', { description: 'This page follows it.' });
-				follow(status.target_label);
+				// (The page's job may be an older, finished one: the poll takes the running one's start.)
+				follow(status.target_label, null);
 				return;
 			}
 			toast.error('The switch did not start', {
@@ -261,12 +300,26 @@
 			</Card.Root>
 		{/if}
 
+		{#if probeFailed}
+			<Alert.Root variant="destructive" data-testid="web-server-probe-failed">
+				<AlertTriangle class="size-4" />
+				<Alert.Title>MiraServe could not be asked what it supports</Alert.Title>
+				<Alert.Description>
+					The panel asks the installed MiraServe what it supports before it writes the web
+					server's configuration, and that failed (is the temporary folder full?). No web server
+					change is written until it answers: it is asked again every minute, and changes held
+					back meanwhile are applied then. Certificate requests wait too.
+				</Alert.Description>
+			</Alert.Root>
+		{/if}
+
 		<Card.Root data-testid="web-server-card">
 			<Card.Header>
 				<Card.Title>Web server</Card.Title>
 				<Card.Description>
 					Your sites are served by
-					<span class="font-medium text-foreground" data-testid="web-server-current">{status.current_label}</span>.
+					<span class="font-medium text-foreground" data-testid="web-server-current">{status.current_label}</span>{#if status.current_version}&nbsp;<span data-testid="web-server-current-version">{status.current_version}</span>{/if}.
+					A switch goes to {status.target_label}{#if status.target_version}&nbsp;<span data-testid="web-server-target-version">{status.target_version}</span>{:else if status.target === 'nginx'}&nbsp;(installed by the switch){/if}.
 				</Card.Description>
 			</Card.Header>
 			<Card.Content class="space-y-4">
@@ -278,6 +331,14 @@
 						Nginx is the classic web server. Every panel feature works with it.
 					{/if}
 				</p>
+
+				<p class="text-sm" data-testid="web-server-what-happens">{status.what_happens}</p>
+
+				{#if status.not_available.length > 0}
+					<p class="text-sm text-muted-foreground" data-testid="web-server-not-available">
+						Not available with {status.target_label}: {status.not_available.join(', ')}.
+					</p>
+				{/if}
 
 				{#if status.unavailable_reason && !following}
 					<Alert.Root data-testid="web-server-unavailable">
@@ -318,7 +379,7 @@
 
 				<Button
 					onclick={openConfirm}
-					disabled={!status.available || !!following}
+					disabled={!status.available || !!following || blocking.length > 0}
 					data-testid="web-server-switch"
 				>
 					<ArrowLeftRight class="mr-2 h-4 w-4" />
@@ -387,7 +448,7 @@
 		title="Switch to {status.target_label}?"
 		description="Your sites stay up while {status.target_label} is prepared. Then they are down for a few seconds, and this panel restarts (it is away for up to a minute). Every site is checked afterwards; if anything is wrong, everything is put back automatically."
 		confirmLabel="Switch to {status.target_label}"
-		confirmDisabled={!status.available}
+		confirmDisabled={!status.available || blocking.length > 0}
 		onConfirm={confirmSwitch}
 	>
 		<div class="space-y-3 text-sm" data-testid="web-server-confirm">

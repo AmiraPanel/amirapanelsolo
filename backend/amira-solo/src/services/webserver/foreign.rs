@@ -847,9 +847,20 @@ pub async fn not_carried(paths: &PathsConfig, db: &sqlx::PgPool) -> Result<Vec<F
         .into_iter()
         .collect();
     let snippets = PathBuf::from(&paths.nginx_snippets_dir);
-    tokio::task::spawn_blocking(move || scan_not_carried(&snippets, &domains, &file_sites, &wordpress_root))
+    let found = tokio::task::spawn_blocking(move || scan_not_carried(&snippets, &domains, &file_sites, &wordpress_root))
         .await
-        .map_err(|e| AppError::Internal(format!("the Nginx snippets could not be checked: {e}")))
+        .map_err(|e| AppError::Internal(format!("the Nginx snippets could not be checked: {e}")))?;
+    // The AI Security Guard's blocks the switch carries over (from its
+    // executed actions, as refusal rules): not a loss. Only a path in the
+    // file that no executed action names would be dropped.
+    let carried = super::switch::guard_paths(db).await?;
+    Ok(found
+        .into_iter()
+        .filter(|f| match &f.kind {
+            Kind::GuardDeny(p) => !carried.get(&f.site.to_ascii_lowercase()).is_some_and(|v| v.contains(p)),
+            _ => true,
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1558,6 +1569,9 @@ mod tests {
             "services/nginx_includes.rs: \"redirects\"",
             "services/nginx_includes.rs: section",
             "services/web_guard.rs: SNIPPET_SECTION",
+            // The switch to Nginx writes the guard's file from its executed
+            // actions, the same text guard::executors writes.
+            "services/webserver/switch.rs: GUARD_SECTION",
             "services/webserver/switch.rs: SPA_SECTION",
         ]
         .into_iter()

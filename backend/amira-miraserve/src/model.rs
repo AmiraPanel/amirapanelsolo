@@ -186,6 +186,36 @@ pub struct ServerModel {
     /// not written ([`crate::PanelPaths::acme_webroot`] stays empty).
     #[serde(default)]
     pub acme_webroot: Option<String>,
+    /// `deny-list-exempt "<file>"` (MiraServe 0.1.11): addresses no deny
+    /// list refuses (at most 4096 entries). Written only when the binary
+    /// takes it ([`crate::features::Features::deny_list`]) and only together
+    /// with at least one site deny list.
+    #[serde(default)]
+    pub deny_list_exempt: Option<String>,
+}
+
+/// The one folder MiraServe 0.1.11 reads address lists from (root:miraserve
+/// 0750, files 0640, every parent root's and writable by nobody else).
+pub const DENY_LIST_DIR: &str = "/etc/miraserve/lists";
+/// Most `deny-list` lines in one site block.
+pub const MAX_SITE_DENY_LISTS: usize = 4;
+
+/// One `deny-list "<file>" label="<label>"` line. The label is what the
+/// access log names for a refused request (`deny="deny-list:<label>"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyList {
+    /// A file directly in [`DENY_LIST_DIR`].
+    pub path: String,
+    /// 1-32 characters `a-z 0-9 - _`.
+    pub label: String,
+}
+
+/// A label MiraServe takes for a deny list or a rewrite rule:
+/// `[a-z0-9][a-z0-9_-]{0,31}`. Pure.
+#[must_use]
+pub fn label_ok(label: &str) -> bool {
+    let b = label.as_bytes();
+    !b.is_empty() && b.len() <= 32 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_'))
 }
 
 const fn yes() -> bool {
@@ -554,13 +584,18 @@ pub struct RewriteRule {
     /// Only when a regular file is at the request path (Apache `-f`).
     #[serde(default)]
     pub if_regular_file: bool,
+    /// `label="<label>"` (MiraServe 0.1.11): what the access log names for a
+    /// request the rule refused (`deny="rewrite:<label>"`). Written only when
+    /// set; [`label_ok`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl RewriteRule {
     /// A rule with no condition that keeps the query string.
     #[must_use]
     pub fn new(pattern: &str, action: RewriteAction) -> Self {
-        Self { pattern: pattern.to_owned(), action, if_not_file: false, if_not_regular_file: false, host: None, method: None, query: None, header: None, conds: Vec::new(), keep_query: true, if_file: false, if_regular_file: false }
+        Self { pattern: pattern.to_owned(), action, if_not_file: false, if_not_regular_file: false, host: None, method: None, query: None, header: None, conds: Vec::new(), keep_query: true, if_file: false, if_regular_file: false, label: None }
     }
 }
 
@@ -728,6 +763,10 @@ pub struct SiteModel {
     /// or a site of the panel itself): port 80 redirects to HTTPS.
     #[serde(default)]
     pub http: Option<HttpMode>,
+    /// Site-level `deny-list` lines (at most [`MAX_SITE_DENY_LISTS`]): only
+    /// this site refuses the addresses in them. Empty = nothing written.
+    #[serde(default)]
+    pub deny_lists: Vec<DenyList>,
 }
 
 impl SiteModel {
@@ -753,6 +792,7 @@ impl SiteModel {
             guard: Guard::default(),
             owner_dir: None,
             http: None,
+            deny_lists: Vec::new(),
         }
     }
 }

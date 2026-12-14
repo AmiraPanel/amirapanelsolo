@@ -267,6 +267,11 @@ install_upgrade_libs() { # <lib dir of the release>
     install -d -o root -g root -m 0755 "$UPGRADE_LIB_DIR" \
         && install -o root -g root -m 0644 "$1/webmail.sh" "${UPGRADE_LIB_DIR}/webmail.sh" \
         || warn "lib/webmail.sh could not be kept for the installed upgrader (${UPGRADE_LIB_DIR})"
+    # The mail server's base too: a retry at the same version runs both.
+    if [[ -f "$1/mail_base.sh" && ! -L "$1/mail_base.sh" ]]; then
+        install -o root -g root -m 0644 "$1/mail_base.sh" "${UPGRADE_LIB_DIR}/mail_base.sh" \
+            || warn "lib/mail_base.sh could not be kept for the installed upgrader (${UPGRADE_LIB_DIR})"
+    fi
 }
 
 webmail_load_lib() {
@@ -286,11 +291,87 @@ webmail_load_lib() {
     WEBMAIL_LIB_LOADED=1
 }
 
+# An alert on the panel's Alerts page (not only this log), once per upgrade
+# and kind: <kind> <message>.
+# The ids are kept (UPGRADE_ALERT_IDS, and while a roll back is possible in
+# UPGRADE_ALERTS_FILE beside the journal, for the recovery of an interrupted
+# run): a roll back takes back what this upgrade said about a version that
+# is no longer there. The commit point drops the file (the alerts stand).
+UPGRADE_ALERT_IDS=""
+UPGRADE_ALERTS_FILE="/var/lib/amira-solo/upgrade.alerts"
+upgrade_alert() {
+    local id
+    id="$(panel_psql -q -At -v ON_ERROR_STOP=1 -d amira_solo -v kind="$1" -v msg="$2" 2>/dev/null <<'SQL' || true
+INSERT INTO alerts (alert_type, severity, message) SELECT :'kind', 'warning', :'msg'
+WHERE NOT EXISTS (SELECT 1 FROM alerts WHERE alert_type = :'kind' AND message = :'msg' AND NOT COALESCE(acknowledged, FALSE))
+RETURNING id;
+SQL
+)"
+    [[ "$id" =~ ^[0-9]+$ ]] || return 0
+    UPGRADE_ALERT_IDS+="${UPGRADE_ALERT_IDS:+,}${id}"
+    if [[ -f "$UPGRADE_JOURNAL" && ! -L "$UPGRADE_ALERTS_FILE" ]]; then
+        ( umask 077; echo "$id" >> "$UPGRADE_ALERTS_FILE" ) 2>/dev/null || true
+    fi
+    return 0
+}
+# upgrade_alerts_take_back: the alerts this run raised, and those an
+# interrupted run noted in UPGRADE_ALERTS_FILE, are removed.
+upgrade_alerts_take_back() {
+    local id ids="$UPGRADE_ALERT_IDS"
+    if [[ -f "$UPGRADE_ALERTS_FILE" && ! -L "$UPGRADE_ALERTS_FILE" ]]; then
+        while IFS= read -r id || [[ -n "$id" ]]; do
+            [[ "$id" =~ ^[0-9]+$ ]] && ids+="${ids:+,}${id}"
+        done < "$UPGRADE_ALERTS_FILE"
+    fi
+    if [[ -n "$ids" ]]; then
+        panel_psql -q -d amira_solo -c "DELETE FROM alerts WHERE id IN (${ids})" >/dev/null 2>&1 || true
+    fi
+    UPGRADE_ALERT_IDS=""
+    rm -f -- "$UPGRADE_ALERTS_FILE"
+}
+
+# The mark has one meaning: a mail step (the mail base step or the
+# webmail's Dovecot step) did not complete. Every upgrade runs both steps
+# (a newer version, --local, and an upgrade at the same version, which
+# runs them only for this mark: "run amira-solo-upgrade again"); a run in
+# which both complete removes it. (A refused step leaves dovecot.conf as it
+# was, a failed reload puts it back: nothing else is carried over.)
+MAIL_SETUP_PENDING="/var/lib/amira-solo/mail-setup-pending"
+MAIL_SETUP_OWED=0
+# Due once this run turned the saved quotas on (reported with the panel up).
+MAIL_QUOTA_REPORT_DUE=0
+mail_setup_finish() {
+    if [[ "$MAIL_SETUP_OWED" == 0 ]]; then
+        rm -f -- "$MAIL_SETUP_PENDING"
+    else
+        # (/var/lib/amira-solo stays as it is, 0700: never widened.)
+        [[ -d /var/lib/amira-solo ]] || install -d -m 0700 /var/lib/amira-solo 2>/dev/null || true
+        { ( umask 077; echo owed > "$MAIL_SETUP_PENDING" ); } \
+            || warn "the mark ${MAIL_SETUP_PENDING} could not be written"
+        log "The mail server's setup is owed (see above): fix it, then run amira-solo-upgrade again — it retries at this version"
+    fi
+}
+
 webmail_mail_step() {
-    [[ "$WEBMAIL_LIB_LOADED" == 1 ]] || return 0
+    if [[ "$WEBMAIL_LIB_LOADED" != 1 ]]; then
+        MAIL_SETUP_OWED=1
+        warn "lib/webmail.sh was not found — the webmail's mail setup stays owed (${MAIL_SETUP_PENDING})"
+        return 0
+    fi
     step "Amira Webmail: Dovecot master user, trusted login source, fail2ban..."
-    install_amira_webmail_mail 2>&1 | tee -a "$LOG_FILE" \
-        || warn "Amira Webmail's mail-side setup needs attention (see messages above) — mail delivery is unaffected."
+    local why
+    WEBMAIL_REFUSAL_FILE="$(mktemp)"
+    export WEBMAIL_REFUSAL_FILE
+    if ! install_amira_webmail_mail 2>&1 | tee -a "$LOG_FILE"; then
+        warn "Amira Webmail's mail-side setup needs attention (see messages above) — mail delivery is unaffected."
+        why="$(head -c 400 "$WEBMAIL_REFUSAL_FILE" 2>/dev/null || true)"
+        if [[ -n "$why" ]]; then
+            MAIL_SETUP_OWED=1
+            # The webmail cannot sign in to Dovecot without this.
+            upgrade_alert webmail "Webmail sign-in does not work: the upgrade could not set up the webmail's login in Dovecot. ${why} Fix /etc/dovecot/dovecot.conf (a backup is kept next to it), then run amira-solo-upgrade again. Upgrade log: ${LOG_FILE}"
+        fi
+    fi
+    rm -f "$WEBMAIL_REFUSAL_FILE"; unset WEBMAIL_REFUSAL_FILE
     if command -v doveconf >/dev/null 2>&1 && ! doveconf -n >/dev/null 2>&1; then
         error "doveconf -n fails — check /etc/dovecot/dovecot.conf (backups next to it)"
     fi
@@ -1313,7 +1394,7 @@ for name in sorted(os.listdir(UNITS)):
 print("\n".join(out))
 PY
 )" || { warn "Apps left by deleted domains: not checked (${out:-error})"; return 0; }
-    install -d -m 0755 /var/lib/amira-solo 2>/dev/null || true
+    [[ -d /var/lib/amira-solo ]] || install -d -m 0700 /var/lib/amira-solo 2>/dev/null || true
     if [[ -z "$out" ]]; then
         rm -f /var/lib/amira-solo/orphan-apps.txt
         return 0
@@ -2192,6 +2273,59 @@ mail_protection_step() {
 # Here: make sure Dovecot includes the generated file (fresh installs ship
 # the line), checked with doveconf before it stays. Warn-only, idempotent.
 
+# An older dovecot.conf brought up to what the webmail's Dovecot step needs
+# (lib/mail_base.sh): the quota plugin line and the default quota rule, as a
+# fresh install has them. Checked with doveconf on a copy, a backup kept,
+# reloaded only on change (a failed reload puts the file back); a current server
+# is left as it is. What cannot be done is said here and on the Alerts page,
+# and stays owed (${MAIL_SETUP_PENDING}).
+mail_base_step() { # <lib of the release>
+    local lib=""
+    if [[ -f "${SCRIPT_DIR}/lib/mail_base.sh" ]]; then
+        lib="${SCRIPT_DIR}/lib/mail_base.sh"
+    elif [[ -n "${1:-}" && -f "$1" ]]; then
+        lib="$1"
+    fi
+    if [[ -z "$lib" ]]; then
+        MAIL_SETUP_OWED=1
+        warn "No lib/mail_base.sh found — dovecot.conf was not checked; the mail setup stays owed (${MAIL_SETUP_PENDING})"
+        return 0
+    fi
+    # shellcheck source=installer/solo/lib/mail_base.sh
+    # shellcheck disable=SC1090
+    source "$lib"
+    command -v doveconf >/dev/null 2>&1 && [[ -f "$MAIL_BASE_DOVECOT_CONF" ]] || return 0
+    step "Mail server: what the webmail needs in dovecot.conf (quota plugin, default rule)..."
+    local out rc=0
+    out="$(mktemp)"
+    # In this shell (its MAIL_BASE_* variables are the answer), its output
+    # kept for the log.
+    mail_base_step_run > "$out" 2>&1 || rc=$?
+    tee -a "$LOG_FILE" < "$out"
+    rm -f "$out"
+    if [[ "$rc" != 0 ]]; then
+        MAIL_SETUP_OWED=1
+        upgrade_alert mail_base "The upgrade could not set up dovecot.conf for the webmail: ${MAIL_BASE_REASON:-see the upgrade log}. Fix it, then run amira-solo-upgrade again (it retries at this version). Upgrade log: ${LOG_FILE}"
+    fi
+    [[ "$MAIL_BASE_ENFORCED" != 1 ]] || MAIL_QUOTA_REPORT_DUE=1
+    return 0
+}
+
+# With the panel up again: the mailboxes Dovecot reports at or over their
+# saved quota now that the quotas apply (lib/mail_base.sh asks doveadm,
+# bounded; a mailbox it does not answer for is counted, never guessed).
+mail_quota_report_step() {
+    [[ "$MAIL_QUOTA_REPORT_DUE" == 1 ]] && declare -F mail_base_quota_report >/dev/null || return 0
+    MAIL_QUOTA_REPORT_DUE=0
+    mail_base_quota_report
+    if [[ ${#MAIL_BASE_FULL[@]} -gt 0 ]]; then
+        warn "Mail server: over their saved quota (Dovecot): ${MAIL_BASE_FULL[*]} — new mail for them bounces until the quota is raised or mail is removed"
+        upgrade_alert mail_quota "These mailboxes are over their saved quota; new mail for them bounces until the quota is raised or mail is removed: ${MAIL_BASE_FULL[*]}."
+    fi
+    [[ "$MAIL_BASE_UNKNOWN" == 0 ]] || warn "Mail server: Dovecot did not report the quota of ${MAIL_BASE_UNKNOWN} mailbox(es) in time (doveadm quota get)"
+    return 0
+}
+
 mail_sni_step() {
     local conf=/etc/dovecot/dovecot.conf include='!include_try /etc/dovecot/amira-sni.conf' tmp
     if [[ ! -x /usr/local/lib/amira-solo/mail-sni.sh ]]; then
@@ -2509,6 +2643,11 @@ SYSTEM_PATHS=(
     /usr/local/sbin/amira-solo-upgrade
     /usr/local/sbin/amira-solo
     /etc/sysctl.d/60-amira-protected-links.conf
+    # dovecot.conf, which the upgrade's mail steps change (the quota plugin
+    # and rule, the webmail's login): back as it was, reloaded, after a roll
+    # back; and the mark of a mail setup still owed, as before the upgrade.
+    /etc/dovecot/dovecot.conf
+    /var/lib/amira-solo/mail-setup-pending
 )
 # Globs, as they are when this upgrade starts (an absent one is not listed).
 for _p in /etc/php/[0-9].[0-9]/fpm/pool.d /etc/systemd/system/amira-app-*.service; do
@@ -2553,6 +2692,11 @@ system_restore() {
     # never a restart; a stopped or masked one reads them when it starts).
     if systemctl is-active --quiet nginx 2>/dev/null; then
         { nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null; } || { error "nginx did not take the restored configuration: nginx -t"; rc=1; }
+    fi
+    # The restored dovecot.conf in effect: checked first, then a reload
+    # (never a restart; a stopped one reads it when it starts).
+    if [[ -f /etc/dovecot/dovecot.conf ]] && systemctl is-active --quiet dovecot 2>/dev/null; then
+        { doveconf -n >/dev/null 2>&1 && systemctl reload dovecot 2>/dev/null; } || { error "Dovecot did not take the restored configuration: doveconf -n"; rc=1; }
     fi
     local fpm
     for fpm in /etc/php/[0-9].[0-9]/fpm; do
@@ -2628,14 +2772,14 @@ upgrade_commit() {
             || { rm -f -- "$vtmp"; error "VERSION could not be written"; return 1; }
         rm -f -- "$vtmp"
     fi
-    install -d -m 0755 /var/lib/amira-solo 2>/dev/null || true
+    [[ -d /var/lib/amira-solo ]] || install -d -m 0700 /var/lib/amira-solo 2>/dev/null || true
     # The mark must be on disk BEFORE the journal goes: else neither a roll
     # back nor a retry would be left.
     if ! { : > "$POST_UPGRADE_PENDING" && sync -- "$POST_UPGRADE_PENDING" && [[ -f "$POST_UPGRADE_PENDING" ]]; }; then
         error "the mark ${POST_UPGRADE_PENDING} could not be written: the upgrade is NOT committed (the next run rolls it back)"
         return 1
     fi
-    rm -f -- "$UPGRADE_JOURNAL" "$UPGRADE_FENCE"
+    rm -f -- "$UPGRADE_JOURNAL" "$UPGRADE_FENCE" "$UPGRADE_ALERTS_FILE"
     sync -- "$(dirname "$UPGRADE_JOURNAL")" 2>/dev/null || true
 }
 
@@ -2703,6 +2847,9 @@ upgrade_lock() {
         rm -f -- "$UPGRADE_FENCE"
         log "A leftover upgrade fence without a journal was removed; the panel takes changes again"
     fi
+    # A ledger of alert ids without a journal belongs to a committed run
+    # (interrupted after the journal went): never taken back by a later one.
+    [[ -f "$UPGRADE_JOURNAL" ]] || rm -f -- "$UPGRADE_ALERTS_FILE"
     # An interrupted switch is recovered by the switch command, before
     # anything is upgraded underneath it.
     [[ -f "$SWITCH_JOURNAL" ]] && die "An interrupted web server switch must be recovered first (${SWITCH_JOURNAL}): run amira-solo-switch-webserver <nginx|miraserve> again, then upgrade."
@@ -2711,6 +2858,8 @@ upgrade_lock() {
 
 upgrade_journal() { # <stage>
     local tmp="${UPGRADE_JOURNAL}.tmp"
+    # A new journal starts with an empty ledger of alert ids.
+    [[ -f "$UPGRADE_JOURNAL" ]] || rm -f -- "$UPGRADE_ALERTS_FILE"
     # The fence first: the panel takes no change from now until the commit.
     { root_private_dir "$UPGRADE_FENCE_DIR" && ( umask 027; : > "$UPGRADE_FENCE" ) \
         && root_owner "$UPGRADE_FENCE" && chmod 0640 "$UPGRADE_FENCE" && sync -- "$UPGRADE_FENCE"; } \
@@ -2761,6 +2910,7 @@ restore_from() {
     # the sites answer as they did, not merely the panel.
     if (( ok == 0 )) && [[ -s "${dir}/sites-before.tsv" ]]; then
         local after out="" same=0
+        upgrade_probe_identity_load "$dir"
         after="$(mktemp)"
         for i in 1 2 3; do
             sleep 3
@@ -2787,6 +2937,7 @@ upgrade_recover() {
         die "the interrupted upgrade's backup (${dir:-none}) is not there — nothing was changed; look at ${UPGRADE_JOURNAL}"
     fi
     if restore_from "$dir"; then
+        upgrade_alerts_take_back
         rm -f -- "$UPGRADE_JOURNAL" "$UPGRADE_FENCE"
         error "RECOVERED: the interrupted upgrade was rolled back to v${from:-?}; it answers. Run the upgrade again."
     else
@@ -2802,18 +2953,79 @@ upgrade_recover() {
 # a certificate, plain HTTP otherwise (over HTTPS an HTTP-only site would
 # meet the panel's default block). A list that cannot be read is a
 # failure, never "no sites".
+# The probe identity (docs/MIRASERVE.md, "The probe address"),
+# decided by the NEW version's panel binary (`amira-solo webserver
+# probe-identity`, the rule the panel and switch-webserver.sh use): on a
+# server where MiraServe serves the sites, while a Cloudflare Tunnel is set
+# up and sites refuse unknown visitors, the address the checks claim
+# (X-Forwarded-For). Nothing otherwise — never on Nginx. Chosen ONCE before
+# anything stops (upgrade_probe_identity_decide <binary>), kept in the
+# roll back folder (probe-id, also when empty) and read back for the
+# "after", the roll back and a recovery.
+UPGRADE_PROBE_ID=""
+UPGRADE_PROBE_ID_SET=""
+upgrade_probe_identity_decide() { # <the new amira-solo binary>
+    local err rc=0 why
+    err="$(mktemp)"
+    # A copy, as the panel's user, bounded (solo_program_exec_as): never
+    # from /tmp, never as root. Nginx answers at once (no database).
+    UPGRADE_PROBE_ID="$(solo_program_exec_as "${AMIRA_USER:-amira}" 60 "$1" webserver probe-identity 2>"$err")" || rc=$?
+    why="$(awk 'NR <= 3 { sub(/^amira-solo: /, ""); print }' "$err")"
+    rm -f -- "$err"
+    if (( rc == 3 )); then
+        UPGRADE_PROBE_ID_ERR="${why}. Nothing was changed."
+        return 3
+    elif (( rc != 0 )); then
+        UPGRADE_PROBE_ID_ERR="the visitor address of the site checks could not be decided (${why:-exit ${rc}}): nothing was changed"
+        return 1
+    fi
+    if [[ ! "$UPGRADE_PROBE_ID" =~ ^[0-9.]*$ ]]; then
+        UPGRADE_PROBE_ID_ERR="the visitor address of the site checks is not an address (${UPGRADE_PROBE_ID}): nothing was changed"
+        return 1
+    fi
+    UPGRADE_PROBE_ID_SET=1
+}
+# upgrade_probe_identity_keep <dir>: into the roll back folder.
+upgrade_probe_identity_keep() {
+    printf '%s\n' "$UPGRADE_PROBE_ID" > "$1/probe-id"
+}
+# upgrade_probe_identity_load <dir>: from the roll back folder (a recovery
+# in a new run). A folder without a readable probe-id asks the installed
+# binary again, with a warning; only when that fails too is nothing sent.
+upgrade_probe_identity_load() {
+    [[ -n "$UPGRADE_PROBE_ID_SET" ]] && return 0
+    if [[ -r "$1/probe-id" ]]; then
+        UPGRADE_PROBE_ID="$(head -n 1 "$1/probe-id")"
+    else
+        warn "${1}/probe-id is missing or cannot be read: the visitor of the site checks is asked again"
+        # The installed (root-owned) binary, as the panel's user, bounded:
+        # what the panel runs every day; no library needed at this point.
+        UPGRADE_PROBE_ID="$(cd / && runuser -u "${AMIRA_USER:-amira}" -- timeout 60 "${AMIRA_HOME}/bin/amira-solo" webserver probe-identity 2>/dev/null < /dev/null)" || {
+            warn "the visitor of the site checks could not be asked again: none is sent"
+            UPGRADE_PROBE_ID=""
+        }
+    fi
+    [[ "$UPGRADE_PROBE_ID" =~ ^[0-9.]*$ ]] || UPGRADE_PROBE_ID=""
+    UPGRADE_PROBE_ID_SET=1
+}
+
 upgrade_probe_sites() {
-    local list d ssl code fp
+    local list d ssl code fp id idh=()
+    id="$UPGRADE_PROBE_ID"
+    if [[ -n "$id" ]]; then
+        idh=(-H "X-Forwarded-For: ${id}")
+        echo "the site checks ask as the visitor ${id} (a Cloudflare Tunnel is set up and sites refuse unknown visitors)" >&2
+    fi
     command -v psql >/dev/null 2>&1 || { echo "psql is missing: the sites cannot be listed" >&2; return 1; }
     list="$(panel_psql -At -F $'\t' amira_solo -c "SELECT domain, CASE WHEN ssl_enabled THEN 't' ELSE 'f' END FROM domains ORDER BY domain" 2>/dev/null)" \
         || { echo "the sites could not be listed from the database" >&2; return 1; }
     while IFS=$'\t' read -r d ssl; do
         [[ "$d" =~ ^[a-z0-9.-]+$ ]] || continue
         if [[ "$ssl" == t ]]; then
-            code="$(curl -sk -o /dev/null -m 10 -w '%{http_code}' --resolve "${d}:443:127.0.0.1" "https://${d}/" 2>/dev/null || true)"
+            code="$(curl -sk -o /dev/null -m 10 -w '%{http_code}' "${idh[@]}" --resolve "${d}:443:127.0.0.1" "https://${d}/" 2>/dev/null || true)"
             fp="$( { timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$d" < /dev/null 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null | sed -n 's/^.*Fingerprint=//p'; } || true)"
         else
-            code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' --resolve "${d}:80:127.0.0.1" "http://${d}/" 2>/dev/null || true)"
+            code="$(curl -s -o /dev/null -m 10 -w '%{http_code}' "${idh[@]}" --resolve "${d}:80:127.0.0.1" "http://${d}/" 2>/dev/null || true)"
             fp=""
         fi
         printf '%s\t%s\t%s\n' "$d" "${code:-000}" "$fp"
@@ -2887,8 +3099,12 @@ root_place() {
 # no library, no panel program, or an archive that
 # cannot be read stops the upgrade. Prints why.
 release_programs_run() {
-    local archive="$1" dir rc=0 why need have
-    dir="$(mktemp -d)"
+    local archive="$1" dir="" rc=0 why need have
+    # Root's own folder (/tmp may be mounted noexec; nothing runs from here,
+    # solo_program_runs runs a copy, but nothing else should write here).
+    [[ -d /root && ! -L /root ]] && dir="$(mktemp -d /root/.amira-release.XXXXXX 2>/dev/null)"
+    [[ -n "$dir" ]] || dir="$(mktemp -d)"
+    chmod 0700 "$dir"
     if ! tar -xzf "$archive" --no-same-owner -C "$dir" ./installer/lib/release_platform.sh ./bin/amira-solo 2>/dev/null \
         || [[ ! -f "$dir/installer/lib/release_platform.sh" || ! -f "$dir/bin/amira-solo" ]]; then
         error "The new release does not carry installer/lib/release_platform.sh and bin/amira-solo (or ${archive} cannot be read): its programs cannot be tried"
@@ -2932,6 +3148,7 @@ rollback() {
     ROLLED_BACK=1
     trap - ERR
     error "Upgrade failed! Rolling back..."
+    upgrade_alerts_take_back
     rm -rf "$EXTRACT_DIR" 2>/dev/null || true
     # The NEW processes first, MiraServe included.
     if restore_from "$ROLLBACK_DIR"; then
@@ -3007,6 +3224,7 @@ if $LOCAL_MODE; then
         source "${SCRIPT_DIR}/lib/release_platform.sh"
         why="$(solo_program_runs "${PROJECT_DIR}/backend/target/release/amira-solo" amira-solo)" || die "${why}: nothing was changed"
     fi
+    upgrade_probe_identity_decide "${PROJECT_DIR}/backend/target/release/amira-solo" || die "$UPGRADE_PROBE_ID_ERR"
 
     # Node.js apps out of the panel's service, before it stops
     pm2_units_step || true
@@ -3037,6 +3255,7 @@ if $LOCAL_MODE; then
     # probed.
     system_backup "${ROLLBACK_DIR}/system" || exit 1
     upgrade_journal backup
+    upgrade_probe_identity_keep "$ROLLBACK_DIR"
     upgrade_probe_sites > "${ROLLBACK_DIR}/sites-before.tsv" \
         || { error "the sites could not be listed before the upgrade (nothing was changed)"; exit 1; }
     log "Backup saved to ${ROLLBACK_DIR}"
@@ -3045,6 +3264,7 @@ if $LOCAL_MODE; then
     rollback_local() {
         trap - EXIT
         error "Upgrade failed! Rolling back..."
+        upgrade_alerts_take_back
         if restore_from "$ROLLBACK_DIR"; then
             rm -f -- "$UPGRADE_JOURNAL" "$UPGRADE_FENCE"
             error "Rolled back to the previous version; it answers. Please investigate the failure."
@@ -3151,9 +3371,16 @@ if $LOCAL_MODE; then
     # WAF (ModSecurity + CRS) and Lynis/rkhunter/chkrootkit (idempotent)
     security_tools_step
 
+    # The installed upgrader's copies (a retry at the same version uses them).
+    install_upgrade_libs "${SCRIPT_DIR}/lib"
+    # dovecot.conf brought up to what the webmail needs first
+    # (lib/mail_base.sh): its Dovecot step refuses next to an older file.
+    mail_base_step
+
     # Amira Webmail, mail side (idempotent; server block + Roundcube below)
     webmail_load_lib
     webmail_mail_step
+    mail_setup_finish
 
     # fail2ban jails that watch the real mail logs, Unbound for blocklists,
     # Dovecot log rotation, spam → Junk (idempotent)
@@ -3211,6 +3438,7 @@ if $LOCAL_MODE; then
     # The commit point: no roll back after it; what follows is retried.
     upgrade_commit || exit 1
     post_upgrade_steps
+    mail_quota_report_step
 
     NEW_VERSION=$(get_current_version)
     upgrade_notices_step "$UPGRADE_STARTED_AT"
@@ -3263,6 +3491,17 @@ if [[ "$CURRENT_VERSION" != "unknown" ]]; then
         if ! $CHECK_ONLY && [[ -e /var/lib/amira-solo/suspend-reload-pending ]]; then
             step "nginx: the reload for suspended sites is still pending — trying again..."
             suspended_sites_step || die "nginx: the reload for suspended sites is still pending — a suspended site's HTTPS block may still serve. Check 'nginx -t', then run the upgrade again."
+        fi
+        # The mail server's setup owed by the upgrade to this version (a
+        # step that did not complete): the alerts say "run
+        # amira-solo-upgrade again", and that run stops at this check.
+        if ! $CHECK_ONLY && [[ -e "$MAIL_SETUP_PENDING" ]]; then
+            step "The mail server's setup is still owed — trying again..."
+            mail_base_step "${UPGRADE_LIB_DIR}/mail_base.sh"
+            webmail_load_lib "${UPGRADE_LIB_DIR}/webmail.sh"
+            webmail_mail_step
+            mail_setup_finish
+            mail_quota_report_step
         fi
         # The steps after an interrupted upgrade's commit point.
         if ! $CHECK_ONLY && [[ -e "$POST_UPGRADE_PENDING" ]]; then
@@ -3354,6 +3593,20 @@ fi
 # stops or is replaced (1.30.0: built for glibc 2.39, they do not start on
 # Ubuntu 22.04). Nothing was changed when they do not.
 release_programs_run "$ARCHIVE_FILE" || die "The new version's programs do not start on this system (see above): nothing was changed, the installed version keeps running."
+# The visitor the site checks claim, decided by the new version's binary
+# (unpacked into a root-only folder; solo_program_exec_as runs a copy).
+PROBE_BIN_DIR=""
+[[ -d /root && ! -L /root ]] && PROBE_BIN_DIR="$(mktemp -d /root/.amira-probe-id.XXXXXX 2>/dev/null)"
+[[ -n "$PROBE_BIN_DIR" ]] || PROBE_BIN_DIR="$(mktemp -d)"
+chmod 0700 "$PROBE_BIN_DIR"
+if ! tar -xzf "$ARCHIVE_FILE" --no-same-owner -C "$PROBE_BIN_DIR" ./bin/amira-solo 2>/dev/null; then
+    rm -rf -- "$PROBE_BIN_DIR"
+    die "the new version's program could not be read from ${ARCHIVE_FILE}: nothing was changed"
+fi
+PROBE_RC=0
+upgrade_probe_identity_decide "$PROBE_BIN_DIR/bin/amira-solo" || PROBE_RC=$?
+rm -rf -- "$PROBE_BIN_DIR"
+(( PROBE_RC == 0 )) || die "$UPGRADE_PROBE_ID_ERR"
 
 # Step 4: Node.js apps out of the panel's service, before it stops
 pm2_units_step || true
@@ -3406,6 +3659,7 @@ fi
 system_backup "${ROLLBACK_DIR}/system" || backup_failed "the helpers, sudoers files and units could not be backed up (nothing was changed)"
 upgrade_journal backup
 # What every site answers now (compared after the upgrade).
+upgrade_probe_identity_keep "$ROLLBACK_DIR"
 upgrade_probe_sites > "${ROLLBACK_DIR}/sites-before.tsv" \
     || backup_failed "the sites could not be listed before the upgrade (nothing was changed)"
 
@@ -3430,7 +3684,12 @@ trap 'trap - ERR; rollback' ERR
 trap 'rc=$?; if [[ $rc -ne 0 && -z "${ROLLED_BACK:-}" ]]; then rollback; fi' EXIT
 
 step "Extracting new files..."
-EXTRACT_DIR=$(mktemp -d)
+# Root's own folder, not /tmp: /tmp may be mounted noexec, and the release's
+# programs (the MiraServe binary's checks) run from here.
+EXTRACT_DIR=""
+[[ -d /root && ! -L /root ]] && EXTRACT_DIR="$(mktemp -d /root/.amira-upgrade.XXXXXX 2>/dev/null)"
+[[ -n "$EXTRACT_DIR" ]] || EXTRACT_DIR=$(mktemp -d)
+chmod 0700 "$EXTRACT_DIR"
 tar -xzf "$ARCHIVE_FILE" --no-same-owner -C "$EXTRACT_DIR" || { rm -rf "$EXTRACT_DIR"; rollback; }
 # Never the archive's owners: everything in it root's and not writable for
 # group or others before any helper of it is used (safe-fs.py is used only
@@ -3552,10 +3811,15 @@ if [[ -f "${EXTRACT_DIR}/installer/lib/net_mitigations.sh" ]]; then
     install_net_mitigations 2>&1 | tee -a "$LOG_FILE" || true
 fi
 
+# A dovecot.conf from before the mailbox quota is brought up to the base
+# first: the webmail step refuses next to it (lib/mail_base.sh).
+mail_base_step "${EXTRACT_DIR}/installer/lib/mail_base.sh"
+
 # Amira Webmail, mail side (before the panel starts; idempotent). The
 # server block switch and Roundcube's removal follow the health check.
 webmail_load_lib "${EXTRACT_DIR}/installer/lib/webmail.sh"
 webmail_mail_step
+mail_setup_finish
 
 # fail2ban jails that watch the real mail logs, Unbound for blocklists,
 # Dovecot log rotation, spam → Junk (idempotent)
@@ -3634,6 +3898,7 @@ upgrade_commit "${REMOTE_VERSION:-}" || exit 1
 # 1.28.x never meets a migrated unit), then Amira Webmail; retried by the
 # next run when interrupted.
 post_upgrade_steps
+mail_quota_report_step
 
 # The unpacked release is no longer needed. Earlier upgrades left theirs in
 # /tmp (chkrootkit reports the scripts there as Linux.Xor.DDoS); remove

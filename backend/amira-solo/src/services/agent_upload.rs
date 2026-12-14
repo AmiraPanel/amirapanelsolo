@@ -444,6 +444,11 @@ pub async fn put_piece(
             tracing::warn!(upload_id = %id, %pinned, %ip, "agent upload piece from another address refused");
             return Err(AppError::Forbidden);
         }
+        // Pinned to an address, and this piece has none known: refused too.
+        (Some(pinned), None) => {
+            tracing::warn!(upload_id = %id, %pinned, "agent upload piece without a known address refused");
+            return Err(AppError::Forbidden);
+        }
         (None, Some(ip)) => {
             sqlx::query("UPDATE agent_uploads SET client_ip = $2 WHERE id = $1 AND client_ip IS NULL")
                 .bind(id)

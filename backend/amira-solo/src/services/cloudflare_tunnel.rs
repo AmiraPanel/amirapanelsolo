@@ -2254,6 +2254,14 @@ pub async fn apply_real_ip(db: &PgPool) -> Result<(), AppError> {
     .map(|_| ())
 }
 
+/// Write nginx's trusted proxy list now, whatever was applied before (a
+/// switch to Nginx: the file may be older than the panel's state).
+pub async fn write_real_ip_nginx(db: &PgPool) -> Result<(), AppError> {
+    let trust = real_ip::reload(db).await;
+    let list = real_ip::web_server_trusted(&trust).join("\n");
+    helper(&["real-ip"], Some(&format!("{list}\n")), Duration::from_secs(60)).await.map(|_| ())
+}
+
 /// `tasks::cloudflare_task`, daily: refresh Cloudflare's ranges, then nginx.
 pub async fn refresh_ranges(db: &PgPool, http: &reqwest::Client) -> Result<bool, String> {
     let fetched = real_ip::fetch_published(http).await?;
@@ -2268,6 +2276,10 @@ pub async fn refresh_ranges(db: &PgPool, http: &reqwest::Client) -> Result<bool,
     // Sites in origin lockdown allow exactly these ranges.
     if let Err(e) = crate::services::cloudflare_protection::refresh_origin_conf().await {
         tracing::warn!(error = %e, "Cloudflare lockdown ranges not updated");
+    }
+    // MiraServe's exempt list holds Cloudflare's ranges.
+    if changed {
+        crate::services::web_guard::exempt_inputs_changed().await;
     }
     Ok(changed)
 }

@@ -19,6 +19,21 @@ use std::process::Command;
 
 use serde::Deserialize;
 
+/// Codes about an address list (MiraServe 0.1.11): errors E312–E321 and the
+/// very-short-prefix warning W036. Such an issue is never a site's fault:
+/// the whole apply is refused instead of leaving a site out.
+#[must_use]
+pub fn is_deny_list_code(code: &str) -> bool {
+    code == "W036" || (code.len() == 4 && code.strip_prefix('E').and_then(|n| n.parse::<u16>().ok()).is_some_and(|n| (312..=321).contains(&n)))
+}
+
+/// The first `E312`–`E321` code a MiraServe message names as a word (a
+/// refused reload: `E3xx <ref> [line n:] <path>: <reason>`).
+#[must_use]
+pub fn deny_list_code_in(message: &str) -> Option<&str> {
+    message.split(|c: char| !c.is_ascii_alphanumeric()).find(|w| w.starts_with('E') && is_deny_list_code(w))
+}
+
 /// One error or warning from `miraserve check`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Issue {

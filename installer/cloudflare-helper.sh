@@ -389,6 +389,12 @@ apply_nginx() {   # list file
         die "nginx rejected the trusted proxy list ($(nginx -t 2>&1 | grep -m1 emerg || true)); previous configuration restored"
     fi
     rm -f "$backup"
+    # MiraServe serves the sites and Nginx is stopped (a switch back to Nginx
+    # prepares its files): nginx reads the file when it starts. Anywhere
+    # else (every Nginx server): reloaded, and a reload that fails fails.
+    if [[ -e /etc/miraserve/active ]] && ! systemctl is-active --quiet nginx; then
+        return 0
+    fi
     systemctl reload nginx
 }
 

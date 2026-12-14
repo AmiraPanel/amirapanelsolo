@@ -79,6 +79,11 @@
 			toast.error('Failed to save WAF config', {
 				description: err instanceof Error ? err.message : 'Unknown error'
 			});
+			// Nothing was saved: the controls show what is saved.
+			if (config) {
+				wafEnabled = config.enabled;
+				paranoiaLevel = String(config.paranoia_level);
+			}
 		} finally {
 			savingConfig = false;
 		}

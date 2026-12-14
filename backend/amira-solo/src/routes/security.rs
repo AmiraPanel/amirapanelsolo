@@ -920,12 +920,22 @@ async fn list_blocklists(
 }
 
 /// POST /security/blocklists -- create a new IP blocklist source.
+/// A blocklist switched on (or made active) must not make the active
+/// blocklists more than MiraServe takes: refused (422) before anything is
+/// changed, naming it (under the caller's change lock).
+async fn refuse_oversized_feed(db: &sqlx::PgPool, id: i64, name: &str) -> Result<(), AppError> {
+    match crate::services::ip_filters::feed_refusal(db, id, None).await? {
+        Some(why) => Err(AppError::Validation(format!("The IP blocklist '{name}' stays off: with it MiraServe could not enforce the active blocklists ({why}). Switch off or shorten another blocklist first"))),
+        None => Ok(()),
+    }
+}
+
 async fn create_blocklist(
     admin: RequireAdmin,
     State(state): State<Arc<AppState>>,
     Json(req): Json<IpBlocklistRequest>,
 ) -> Result<Json<IpBlocklist>, AppError> {
-    crate::services::webserver::require_nginx("ip_rules")?;
+    web_guard::require_rules("ip_rules")?;
     let blocklist = ipdb::create_blocklist(&state.db, req).await?;
 
     // Download it and start blocking right away instead of waiting for the
@@ -934,9 +944,30 @@ async fn create_blocklist(
         let st = state.clone();
         let id = blocklist.id;
         tokio::spawn(async move {
-            match ipdb::refresh_blocklist(&st.db, &st.http_client, id).await {
-                Ok(_) => web_guard::apply_or_log(&st.db, &st.config.paths).await,
-                Err(e) => tracing::warn!(blocklist_id = id, error = %e, "first download of a new blocklist failed"),
+            // Checked before anything is stored (web_guard::refresh_feed). A
+            // new list MiraServe could not enforce with the others is
+            // switched off again, with an alert — never a list that looks
+            // active while every later apply fails.
+            match web_guard::refresh_feed(&st.db, &st.config.paths, id).await {
+                Ok(r) => {
+                    if let Some(why) = r.pending {
+                        tracing::warn!(blocklist_id = id, "the new blocklist is not applied yet; owed: {why}");
+                    }
+                }
+                Err(web_guard::FeedError::Refused(msg)) => {
+                    let off = match web_guard::begin().await {
+                        Ok(_tx) => ipdb::set_active(&st.db, id, false).await.map(|_| ()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = off {
+                        tracing::error!(blocklist_id = id, error = %e, "the new blocklist could not be switched off");
+                    }
+                    let msg = format!("{msg}. The new list was switched off");
+                    tracing::warn!(blocklist_id = id, "{msg}");
+                    web_guard::feed_alert(&st.db, id, &msg).await;
+                }
+                Err(web_guard::FeedError::Deferred(msg)) => tracing::info!(blocklist_id = id, "{msg}"),
+                Err(web_guard::FeedError::Failed(e)) => tracing::warn!(blocklist_id = id, error = %e, "first download of a new blocklist failed"),
             }
         });
     }
@@ -966,9 +997,24 @@ async fn update_blocklist(
     Path(id): Path<i64>,
     Json(req): Json<IpBlocklistRequest>,
 ) -> Result<Json<IpBlocklist>, AppError> {
-    crate::services::webserver::require_nginx("ip_rules")?;
+    web_guard::require_rules("ip_rules")?;
+    let tx = web_guard::begin().await?;
+    let before = ipdb::get_blocklist(&state.db, id).await?;
+    if req.is_active == Some(true) && !before.is_active {
+        refuse_oversized_feed(&state.db, id, &before.name).await?;
+    }
     let blocklist = ipdb::update_blocklist(&state.db, id, req).await?;
-    web_guard::apply(&state.db, &state.config.paths).await?;
+    if let Err(e) = tx.apply(&state.db, &state.config.paths).await {
+        // MiraServe: the change is taken back (the previous lists stay in
+        // force). Nginx: as before.
+        if crate::services::webserver::is_miraserve() {
+            let back = IpBlocklistRequest { name: before.name.clone(), source_url: before.source_url.clone(), update_frequency_hours: before.update_frequency_hours, is_active: Some(before.is_active) };
+            if let Err(re) = ipdb::update_blocklist(&state.db, id, back).await {
+                tracing::error!(blocklist_id = id, error = %re, "the blocklist change could not be taken back");
+            }
+        }
+        return Err(e);
+    }
 
     audit::log_action(
         &state.db,
@@ -991,13 +1037,12 @@ async fn delete_blocklist(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let tx = web_guard::begin().await?;
     ipdb::delete_blocklist(&state.db, id).await?;
-    // Its addresses leave the nginx blocklist: they are unblocked. (Nothing
-    // to take out on the MiraServe variant, which never blocked them; a list
-    // must still be deletable there.)
-    if !crate::services::webserver::is_miraserve() {
-        web_guard::apply(&state.db, &state.config.paths).await?;
-    }
+    // Its addresses leave the blocklist: they are unblocked. On MiraServe
+    // a failed apply is owed (the list is deleted either way).
+    let pending = tx.apply_committed(&state.db, &state.config.paths).await?;
+    drop(tx);
 
     audit::log_action(
         &state.db,
@@ -1011,7 +1056,11 @@ async fn delete_blocklist(
     )
     .await;
 
-    Ok(Json(serde_json::json!({ "deleted": true })))
+    let mut out = serde_json::json!({ "deleted": true });
+    if let Some(why) = pending {
+        out["warning"] = serde_json::json!(format!("{} ({why})", web_guard::REMOVAL_PENDING));
+    }
+    Ok(Json(out))
 }
 
 /// POST /security/blocklists/{id}/toggle -- turn a blocklist on or off
@@ -1021,10 +1070,33 @@ async fn toggle_blocklist(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(req): Json<ActiveToggleRequest>,
-) -> Result<Json<IpBlocklist>, AppError> {
-    crate::services::webserver::require_nginx("ip_rules")?;
+) -> Result<Json<serde_json::Value>, AppError> {
+    // Off is a removal: always allowed (as a delete is).
+    if req.active {
+        web_guard::require_rules("ip_rules")?;
+    }
+    let tx = web_guard::begin().await?;
+    let current = ipdb::get_blocklist(&state.db, id).await?;
+    let was = current.is_active;
+    if req.active && !was {
+        refuse_oversized_feed(&state.db, id, &current.name).await?;
+    }
     let blocklist = ipdb::set_active(&state.db, id, req.active).await?;
-    web_guard::apply(&state.db, &state.config.paths).await?;
+    let mut warning = None;
+    if req.active || !crate::services::webserver::is_miraserve() {
+        if let Err(e) = tx.apply(&state.db, &state.config.paths).await {
+            if crate::services::webserver::is_miraserve() && !was {
+                if let Err(re) = ipdb::set_active(&state.db, id, was).await {
+                    tracing::error!(blocklist_id = id, error = %re, "the blocklist switch could not be taken back");
+                }
+            }
+            return Err(e);
+        }
+    } else {
+        // Off is a removal: it stands; a failed apply is owed.
+        warning = tx.apply_committed(&state.db, &state.config.paths).await?;
+    }
+    drop(tx);
 
     audit::log_action(
         &state.db,
@@ -1038,7 +1110,11 @@ async fn toggle_blocklist(
     )
     .await;
 
-    Ok(Json(blocklist))
+    let mut out = serde_json::to_value(&blocklist).map_err(|e| AppError::Internal(e.to_string()))?;
+    if let Some(why) = warning {
+        out["warning"] = serde_json::json!(format!("{} ({why})", web_guard::REMOVAL_PENDING));
+    }
+    Ok(Json(out))
 }
 
 /// POST /security/blocklists/{id}/refresh -- download and replace blocklist
@@ -1048,9 +1124,19 @@ async fn refresh_blocklist(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    crate::services::webserver::require_nginx("ip_rules")?;
-    let outcome = ipdb::refresh_blocklist(&state.db, &state.http_client, id).await?;
-    web_guard::apply(&state.db, &state.config.paths).await?;
+    web_guard::require_rules("ip_rules")?;
+    // Checked before anything is stored: entries MiraServe could not enforce
+    // with the other active lists are refused (422), the previous ones stay.
+    let outcome = match web_guard::refresh_feed(&state.db, &state.config.paths, id).await {
+        Ok(o) => o,
+        Err(web_guard::FeedError::Refused(msg)) => {
+            web_guard::note_feed_refused(&state.db, id).await;
+            return Err(AppError::Validation(msg));
+        }
+        Err(web_guard::FeedError::Deferred(msg)) => return Err(AppError::Unavailable(msg)),
+        Err(web_guard::FeedError::Failed(e)) => return Err(e),
+    };
+    let pending = outcome.pending.clone();
     let count = outcome.entries;
 
     audit::log_action(
@@ -1068,11 +1154,15 @@ async fn refresh_blocklist(
     )
     .await;
 
-    Ok(Json(serde_json::json!({
+    let mut out = serde_json::json!({
         "success": true,
         "entries_loaded": count,
         "skipped": outcome.skipped,
-    })))
+    });
+    if let Some(why) = pending {
+        out["warning"] = serde_json::json!(format!("Downloaded; MiraServe enforces the new entries once its address lists are applied again (tried every minute): {why}"));
+    }
+    Ok(Json(out))
 }
 
 /// GET /security/blocklists/{id}/entries -- list entries for a specific blocklist.

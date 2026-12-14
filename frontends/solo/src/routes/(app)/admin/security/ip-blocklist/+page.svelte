@@ -8,6 +8,7 @@
 	import PageHeader from '$lib/components/common/page-header.svelte';
 	import EmptyState from '$lib/components/common/empty-state.svelte';
 	import ConfirmDialog from '$lib/components/common/confirm-dialog.svelte';
+	import MiraserveRulesNote from '$lib/components/security/miraserve-rules-note.svelte';
 
 	import { Button } from '$lib/components/ui/button';
 	import { Input } from '$lib/components/ui/input';
@@ -123,8 +124,9 @@
 	async function handleDelete() {
 		if (deletingId === null) return;
 		try {
-			await securityApi.deleteBlocklist(deletingId);
-			toast.success('Blocklist deleted');
+			const res = await securityApi.deleteBlocklist(deletingId);
+			if (res?.warning) toast.warning('Blocklist deleted — not applied yet', { description: res.warning });
+			else toast.success('Blocklist deleted');
 			deleteOpen = false;
 			await loadBlocklists();
 		} catch (err) {
@@ -138,11 +140,17 @@
 		refreshingId = id;
 		try {
 			const result = await securityApi.refreshBlocklist(id);
-			toast.success(`Blocklist refreshed: ${result.entries_loaded.toLocaleString()} entries blocked`, {
-				description: result.skipped
-					? `${result.skipped.toLocaleString()} lines skipped (not an address, or a private/reserved range).`
-					: undefined
-			});
+			if (result.warning) {
+				toast.warning(`Blocklist downloaded: ${result.entries_loaded.toLocaleString()} entries, not blocked yet`, {
+					description: result.warning
+				});
+			} else {
+				toast.success(`Blocklist refreshed: ${result.entries_loaded.toLocaleString()} entries blocked`, {
+					description: result.skipped
+						? `${result.skipped.toLocaleString()} lines skipped (not an address, or a private/reserved range).`
+						: undefined
+				});
+			}
 			await loadBlocklists();
 		} catch (err) {
 			toast.error('Failed to refresh blocklist', {
@@ -156,9 +164,10 @@
 	async function toggleBlocklist(bl: IpBlocklist, active: boolean) {
 		togglingId = bl.id;
 		try {
-			await securityApi.toggleBlocklist(bl.id, active);
+			const res = await securityApi.toggleBlocklist(bl.id, active);
 			bl.is_active = active;
-			toast.success(active ? `"${bl.name}" is blocking` : `"${bl.name}" is off — its addresses are unblocked`);
+			if (res?.warning) toast.warning(`"${bl.name}" is off — not applied yet`, { description: res.warning });
+			else toast.success(active ? `"${bl.name}" is blocking` : `"${bl.name}" is off — its addresses are unblocked`);
 		} catch (err) {
 			toast.error('Failed to change the blocklist', {
 				description: err instanceof Error ? err.message : 'Unknown error'
@@ -238,6 +247,8 @@
 			</Button>
 		{/snippet}
 	</PageHeader>
+
+	<MiraserveRulesNote page="blocklists" />
 
 	<!-- IP Check Tool -->
 	<Card.Root>

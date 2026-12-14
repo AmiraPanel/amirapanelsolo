@@ -325,6 +325,64 @@ pub fn hidden_path_rule() -> crate::model::RewriteRule {
     crate::model::RewriteRule::new(&hidden_path_pattern(), crate::model::RewriteAction::Deny { status: 403 })
 }
 
+/// A list file: directly in [`crate::model::DENY_LIST_DIR`], a plain name
+/// ending in `.list`.
+fn check_deny_list_path(path: &str) -> Result<(), RenderError> {
+    let name = path.strip_prefix(crate::model::DENY_LIST_DIR).and_then(|r| r.strip_prefix('/')).unwrap_or("");
+    let ok = name.len() > ".list".len()
+        && name.len() <= 128
+        && name.ends_with(".list")
+        && !name.starts_with('.')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'));
+    if ok { Ok(()) } else { invalid(format!("address list '{path}' is not a file directly in {}", crate::model::DENY_LIST_DIR)) }
+}
+
+/// The address-list files a configuration this renderer wrote names: the
+/// `deny-list "<file>" …` and `deny-list-exempt "<file>"` lines, each file
+/// once, sorted. A list path is a plain name directly in
+/// [`crate::model::DENY_LIST_DIR`] (no escapes), so the line is read exactly.
+/// `None` when such a line is not in that form (a damaged or foreign file).
+#[must_use]
+pub fn deny_list_paths(kdl_text: &str) -> Option<Vec<String>> {
+    let mut out = std::collections::BTreeSet::new();
+    for line in kdl_text.lines() {
+        let l = line.trim_start();
+        if !l.starts_with("deny-list") {
+            continue;
+        }
+        let rest = l.strip_prefix("deny-list-exempt ").or_else(|| l.strip_prefix("deny-list "))?;
+        let quoted = rest.strip_prefix('"')?;
+        let path = &quoted[..quoted.find('"')?];
+        check_deny_list_path(path).ok()?;
+        out.insert(path.to_owned());
+    }
+    Some(out.into_iter().collect())
+}
+
+/// `deny-list "<file>" label="<label>"` lines (MiraServe 0.1.11): at most
+/// [`crate::model::MAX_SITE_DENY_LISTS`], each file once, labels
+/// [`crate::model::label_ok`] and unique.
+fn write_deny_lists(doc: &mut Doc, lists: &[crate::model::DenyList]) -> Result<(), RenderError> {
+    let max = crate::model::MAX_SITE_DENY_LISTS;
+    if lists.len() > max {
+        return invalid(format!("{} address lists on a site: MiraServe takes at most {max}", lists.len()));
+    }
+    for (i, list) in lists.iter().enumerate() {
+        check_deny_list_path(&list.path)?;
+        if lists[..i].iter().any(|d| d.path == list.path) {
+            return invalid(format!("address list '{}' is named twice on a site", list.path));
+        }
+        if !crate::model::label_ok(&list.label) {
+            return invalid(format!("address list label '{}' is not 1-32 characters a-z, 0-9, '-', '_'", list.label));
+        }
+        if lists[..i].iter().any(|d| d.label == list.label) {
+            return invalid(format!("address list label '{}' is used twice on a site", list.label));
+        }
+        doc.leaf("deny-list", &[kdl::string("address list", &list.path)?, kdl::prop("label", &kdl::string("address list label", &list.label)?)]);
+    }
+    Ok(())
+}
+
 /// The `rewrite { }` block of a site. `has_root`: the site serves files
 /// (`if-not-file` needs a document root).
 fn write_rewrites(doc: &mut Doc, rules: &[crate::model::RewriteRule], has_root: bool) -> Result<(), RenderError> {
@@ -401,6 +459,15 @@ fn write_rewrites(doc: &mut Doc, rules: &[crate::model::RewriteRule], has_root: 
         }
         if !r.keep_query {
             entries.push(kdl::prop("keep-query", &kdl::boolean(false)));
+        }
+        if let Some(label) = &r.label {
+            if !crate::model::label_ok(label) {
+                return invalid(format!("rewrite rule label '{label}' is not 1-32 characters a-z, 0-9, '-', '_' (starting with a letter or digit)"));
+            }
+            if rules.iter().filter(|o| o.label.as_deref() == Some(label.as_str())).count() > 1 {
+                return invalid(format!("rewrite rule label '{label}' is used twice in one site"));
+            }
+            entries.push(kdl::prop("label", &kdl::string("rewrite rule label", label)?));
         }
         if r.conds.is_empty() {
             doc.leaf("rule", &entries);
@@ -748,6 +815,10 @@ pub fn render_server(server: &ServerModel, body_limit: Option<u64>) -> Result<St
         check_abs_path("ACME webroot", webroot)?;
         doc.leaf("acme-webroot", &[kdl::string("ACME webroot", webroot)?]);
     }
+    if let Some(exempt) = &server.deny_list_exempt {
+        check_deny_list_path(exempt)?;
+        doc.leaf("deny-list-exempt", &[kdl::string("exempt list", exempt)?]);
+    }
 
     doc.open("sandbox", &[]);
     if let Some(user) = &server.sandbox.user {
@@ -943,6 +1014,35 @@ fn redirecting_hosts<'a>(site: &'a SiteModel, hosts: &[String]) -> Option<(Vec<S
     (!names.is_empty()).then_some((names, hr))
 }
 
+/// The site's rewrite rules as the names that only redirect run them:
+/// first match wins, so the order and every exception stay. A refusal
+/// without a file test is kept as it is; any other rule without a file test
+/// becomes a plain `pass` with the same pattern and conditions (a request it
+/// matches is not refused by a later rule, and goes on to the redirect).
+/// These names serve no files, so a refusal with a file test is left out,
+/// and the rules after the first other rule with a file test are not
+/// copied (that test decided which of them the site reaches). The panel's
+/// own refusals — the AI Security Guard's paths, Bot Protection, the
+/// certificate authority's path, hotlink protection — come before the site's
+/// and the imported rules, so they always stay. Passes after the last
+/// refusal are dropped: no refusal, no rules. Pure.
+fn redirect_block_rules(rules: &[crate::model::RewriteRule]) -> Vec<crate::model::RewriteRule> {
+    let mut out: Vec<crate::model::RewriteRule> = Vec::new();
+    for r in rules {
+        let file_test = r.if_not_file || r.if_not_regular_file || r.if_file || r.if_regular_file;
+        match (&r.action, file_test) {
+            (crate::model::RewriteAction::Deny { .. }, false) => out.push(r.clone()),
+            (crate::model::RewriteAction::Deny { .. }, true) => {}
+            (_, true) => break,
+            (_, false) => out.push(crate::model::RewriteRule { action: crate::model::RewriteAction::Pass, keep_query: true, label: None, ..r.clone() }),
+        }
+    }
+    while out.last().is_some_and(|r| !matches!(r.action, crate::model::RewriteAction::Deny { .. })) {
+        out.pop();
+    }
+    out
+}
+
 /// The block of the hostnames that only redirect.
 fn render_host_redirect(site: &SiteModel, names: &[String], hr: &crate::model::HostRedirect, panel: &PanelPaths) -> Result<String, RenderError> {
     check_redirect_target(&hr.target)?;
@@ -963,9 +1063,24 @@ fn render_host_redirect(site: &SiteModel, names: &[String], hr: &crate::model::H
     doc.leaf("security-headers", &[kdl::string("security headers", site.security_headers.as_str())?]);
     let tls_extra: &[(&'static str, bool)] = if site.compat_tls_1_2 { &[("compat-tls-1-2", true)] } else { &[] };
     write_tls(&mut doc, site.tls.as_ref(), tls_extra, "site")?;
+    // A refused address is refused on these names too.
+    write_deny_lists(&mut doc, &site.deny_lists)?;
     // The names that redirect answer plain HTTP as the site does (no
     // password here: they only redirect).
     write_http(&mut doc, site.http, false);
+    // A request the site refuses (Bot Protection, the AI Security Guard,
+    // hotlink protection, its own and its imported refusal rules) is refused
+    // on these names too, before the redirect ([`redirect_block_rules`]),
+    // with the certificate authority's path passed first as on the site.
+    let rules = redirect_block_rules(&site.rewrites);
+    if !rules.is_empty() {
+        let mut all = Vec::with_capacity(rules.len() + 1);
+        if panel.acme_webroot.is_some() {
+            all.push(crate::model::RewriteRule::new(r"^/\.well-known/acme-challenge/", crate::model::RewriteAction::Pass));
+        }
+        all.extend(rules);
+        write_rewrites(&mut doc, &all, false)?;
+    }
     // The certificate of the site names these hosts too: they must answer
     // the certificate authority themselves.
     if let Some(webroot) = &panel.acme_webroot {
@@ -1043,6 +1158,8 @@ fn render_site_blocks(site: &SiteModel, hosts: &[String], panel: &PanelPaths) ->
     // is about (a suspended site has none).
     let password = !site.suspended && site.guard.basic_auth.is_some();
     write_http(&mut doc, site.http, password);
+    // Address lists apply while the site is suspended too.
+    write_deny_lists(&mut doc, &site.deny_lists)?;
     // The site's guard (headers, visitor list, password); a suspended site
     // answers its 503 page to everyone.
     if !site.suspended {
@@ -1441,6 +1558,7 @@ mod tests {
             min_response_rate_bps: None,
             tls12: false,
             acme_webroot: None,
+            deny_list_exempt: None,
         }
     }
 
@@ -1515,6 +1633,131 @@ mod tests {
              \x20   }\n\
              }\n"
         );
+    }
+
+    /// What a request to a name that only redirects meets: the first rule
+    /// whose pattern matches the path (conditions aside), as MiraServe runs
+    /// them; `None` = no rule, the redirect.
+    fn first_match(rules: &[crate::model::RewriteRule], path: &str) -> Option<crate::model::RewriteAction> {
+        rules.iter().find(|r| regex_lite::Regex::new(&r.pattern).unwrap().is_match(path)).map(|r| r.action.clone())
+    }
+
+    #[test]
+    fn the_names_that_redirect_keep_the_exceptions_of_the_refusals() {
+        use crate::model::{RewriteAction as A, RewriteCond, RewriteRule as R};
+        let deny = A::Deny { status: 403 };
+        // The importer's own examples (amira-htaccess): a folder closed except
+        // for CSS and JS, and `.php` refused except index.php.
+        let closed = vec![R::new(r"^/wp\-content/plugins/x/(?:.*/)?[^/]*\.(css|js)$", A::Pass), R::new(r"^/wp\-content/plugins/x/", deny.clone())];
+        let php = vec![R::new(r"^/(?:.*/)?index\.php$", A::Pass), R::new(r"^/(?:.*/)?[^/]*\.php$", deny.clone())];
+        assert_eq!(redirect_block_rules(&closed), closed);
+        assert_eq!(redirect_block_rules(&php), php);
+        let rules = redirect_block_rules(&php);
+        assert_eq!(first_match(&rules, "/index.php"), Some(A::Pass), "index.php goes on to the redirect");
+        assert_eq!(first_match(&rules, "/blog/index.php"), Some(A::Pass));
+        assert_eq!(first_match(&rules, "/other.php"), Some(deny.clone()));
+        assert_eq!(first_match(&rules, "/about"), None);
+        let rules = redirect_block_rules(&closed);
+        assert_eq!(first_match(&rules, "/wp-content/plugins/x/style.css"), Some(A::Pass));
+        assert_eq!(first_match(&rules, "/wp-content/plugins/x/readme.txt"), Some(deny.clone()));
+        // A negated REQUEST_URI condition: the importer's pass for the
+        // exempted path before the forbid; a refusal with a negated
+        // condition is kept with its conditions.
+        let mut not_admin = R::new("^/", deny.clone());
+        not_admin.conds.push(RewriteCond::header("Cookie", "logged_in", true));
+        let negated = vec![R::new("^/public(?:/|$)", A::Pass), not_admin.clone()];
+        assert_eq!(redirect_block_rules(&negated), negated);
+        assert_eq!(first_match(&redirect_block_rules(&negated), "/public/a.css"), Some(A::Pass));
+        // A redirect or an internal rewrite without a file test: a plain pass
+        // with the same pattern and conditions (no target, no label).
+        let mut moved = R::new("^/old/(.*)$", A::Redirect { target: "/new/$1".into(), status: 301 });
+        moved.conds.push(RewriteCond::query("^id=", false));
+        moved.keep_query = false;
+        let mut to = R::new("^/api/", A::To { path: "/api.php".into() });
+        to.host = Some("a.com".into());
+        to.label = Some("x".into());
+        let out = redirect_block_rules(&[moved.clone(), to.clone(), R::new("^/", deny.clone())]);
+        assert_eq!(out[0], R { action: A::Pass, keep_query: true, ..moved });
+        assert_eq!(out[1], R { action: A::Pass, label: None, ..to });
+        assert_eq!(out.len(), 3);
+        // A rule with a file test that is not a refusal (a front controller,
+        // a pass for existing files): nothing after it is copied; a refusal
+        // with a file test is left out. The panel's refusals come first and
+        // stay.
+        let mut existing = R::new("^/", A::Pass);
+        existing.if_file = true;
+        let mut front = R::new("^(.*)$", A::To { path: "/index.php".into() });
+        front.if_not_file = true;
+        let mut bot = R::new("^/", deny.clone());
+        bot.conds.push(RewriteCond::header("User-Agent", "(?i)badbot", false));
+        bot.label = Some("bp-1".into());
+        let mut missing_only = R::new("^/x$", A::Deny { status: 404 });
+        missing_only.if_not_file = true;
+        assert_eq!(redirect_block_rules(&[existing.clone(), R::new("^/", deny.clone())]), Vec::<R>::new());
+        assert_eq!(redirect_block_rules(&[bot.clone(), missing_only, existing, R::new("^/private/", deny.clone())]), vec![bot.clone()]);
+        assert_eq!(redirect_block_rules(&[bot.clone(), front, R::new("^/private/", deny.clone())]), vec![bot]);
+        // Passes after the last refusal are dropped; only passes: nothing.
+        assert_eq!(redirect_block_rules(&[R::new("^/a", A::Pass), R::new("^/b", deny.clone()), R::new("^/c", A::Pass)]), vec![R::new("^/a", A::Pass), R::new("^/b", deny.clone())]);
+        assert!(redirect_block_rules(&[R::new("^/a", A::Pass), moved_only()]).is_empty());
+        // Rendered: the importer's lines, in its order, before the redirect.
+        let mut site = php_site("a.com", "usr_a");
+        site.host_redirect = Some(crate::model::HostRedirect { hosts: vec!["www.a.com".into()], target: "https://a.com{uri}".into(), status: 301 });
+        site.rewrites = closed;
+        let text = render_site(&site, &panel()).unwrap();
+        let (_, names) = text.split_once("(names that redirect)").unwrap();
+        assert!(names.contains(concat!(
+            "    rewrite {\n",
+            "        rule \"^/\\\\.well-known/acme-challenge/\" pass=#true\n",
+            "        rule \"^/wp\\\\-content/plugins/x/(?:.*/)?[^/]*\\\\.(css|js)$\" pass=#true\n",
+            "        rule \"^/wp\\\\-content/plugins/x/\" deny=403\n",
+            "    }\n",
+        )), "{names}");
+    }
+
+    fn moved_only() -> crate::model::RewriteRule {
+        crate::model::RewriteRule::new("^/old$", crate::model::RewriteAction::Redirect { target: "/new".into(), status: 301 })
+    }
+
+    #[test]
+    fn the_names_that_redirect_refuse_what_the_site_refuses_first() {
+        let mut site = php_site("a.com", "usr_a");
+        site.host_redirect = Some(crate::model::HostRedirect { hosts: vec!["www.a.com".into()], target: "https://a.com{uri}".into(), status: 301 });
+        // As the panel builds them: the ACME 404, a labelled User-Agent
+        // refusal, a Guard path, a regex redirect, a file-test refusal.
+        let mut ua = crate::model::RewriteRule::new("^/", crate::model::RewriteAction::Deny { status: 403 });
+        ua.conds.push(crate::model::RewriteCond::header("User-Agent", "(?i)badbot", false));
+        ua.label = Some("bp-7".into());
+        let mut guard = crate::model::RewriteRule::new("^/secret\\.txt$", crate::model::RewriteAction::Deny { status: 403 });
+        guard.label = Some("guard-1".into());
+        let mut file_only = crate::model::RewriteRule::new("^/x$", crate::model::RewriteAction::Deny { status: 404 });
+        file_only.if_not_file = true;
+        site.rewrites = vec![
+            crate::model::RewriteRule::new(r"^/\.well-known/acme-challenge/", crate::model::RewriteAction::Deny { status: 404 }),
+            ua,
+            guard,
+            crate::model::RewriteRule::new("^/old$", crate::model::RewriteAction::Redirect { target: "/new".into(), status: 301 }),
+            file_only,
+        ];
+        let text = render_site(&site, &panel()).unwrap();
+        let (_, names) = text.split_once("(names that redirect)").unwrap();
+        let rw = names.find("    rewrite {").expect("a rewrite block on the names that redirect");
+        let block = &names[rw..names[rw..].find("\n    }\n").map(|e| rw + e).unwrap()];
+        // The certificate authority first, then the refusals in the site's order.
+        let at = |needle: &str| block.find(needle).unwrap_or_else(|| panic!("{needle} missing: {names}"));
+        let pass = at(r#"rule "^/\\.well-known/acme-challenge/" pass=#true"#);
+        let acme404 = at(r#"rule "^/\\.well-known/acme-challenge/" deny=404"#);
+        let bot = at(r#"rule "^/" deny=403 label="bp-7" {"#);
+        let bot_cond = at(r#"header "User-Agent" "(?i)badbot""#);
+        let guard = at(r#"label="guard-1""#);
+        assert!(pass < acme404 && acme404 < bot && bot < bot_cond && bot_cond < guard, "{names}");
+        // No redirect rule and no file test in it (nothing is served there).
+        assert!(!block.contains("/new") && !block.contains("if-not-file") && !block.contains("^/x$"), "{names}");
+        // Before the routes: the ACME route and the redirect stay.
+        assert!(rw < names.find("route \"/.well-known/acme-challenge/*\"").unwrap() && names.contains("redirect \"https://a.com{uri}\""), "{names}");
+        // Without refusal rules: no rewrite block (the shape of 1.31.0).
+        site.rewrites.retain(|r| !matches!(r.action, crate::model::RewriteAction::Deny { .. }));
+        let text = render_site(&site, &panel()).unwrap();
+        assert!(!text.split_once("(names that redirect)").unwrap().1.contains("rewrite {"), "{text}");
     }
 
     #[test]
@@ -2195,4 +2438,132 @@ mod hidden_path_tests {
         assert!(super::hidden_path_pattern().len() < 512);
     }
 
+}
+
+#[cfg(test)]
+mod deny_list_tests {
+    use super::tests::server;
+    use super::*;
+    use crate::model::{DenyList, RewriteAction, RewriteCond, RewriteRule};
+
+    fn dl(name: &str, label: &str) -> DenyList {
+        DenyList { path: format!("/etc/miraserve/lists/{name}.list"), label: label.into() }
+    }
+
+    fn site() -> SiteModel {
+        SiteModel::new("a.com", vec!["a.com".into()], SiteKind::Static { root: "/home/u/public_html/a.com".into(), spa_fallback: false })
+    }
+
+    /// The list files a rendered configuration names are read back exactly.
+    #[test]
+    fn the_lists_a_configuration_names_are_read_back() {
+        let mut srv = server();
+        srv.deny_list_exempt = Some("/etc/miraserve/lists/exempt-2222222222222222.list".into());
+        let mut a = site();
+        a.deny_lists = vec![dl("feeds-0123456789abcdef", "feeds"), dl("site-0b9c6a52-1f3e-4d5a-9c7b-2e8f00a1b2c3-3333333333333333", "site")];
+        let text = render_config(&srv, &[a, site()], &PanelPaths::default()).unwrap().text;
+        assert_eq!(
+            deny_list_paths(&text).unwrap(),
+            vec![
+                "/etc/miraserve/lists/exempt-2222222222222222.list".to_owned(),
+                "/etc/miraserve/lists/feeds-0123456789abcdef.list".to_owned(),
+                "/etc/miraserve/lists/site-0b9c6a52-1f3e-4d5a-9c7b-2e8f00a1b2c3-3333333333333333.list".to_owned(),
+            ]
+        );
+        let plain = render_config(&server(), &[site()], &PanelPaths::default()).unwrap().text;
+        assert_eq!(deny_list_paths(&plain), Some(Vec::new()));
+        for bad in ["deny-list /etc/miraserve/lists/x.list", "deny-list \"/etc/x.list\"", "deny-list \"/etc/miraserve/lists/../shadow\""] {
+            assert_eq!(deny_list_paths(&format!("{plain}    {bad}\n")), None, "{bad}");
+        }
+    }
+
+    /// Without lists the output is what it was before (an older MiraServe
+    /// never sees the directives).
+    #[test]
+    fn no_lists_write_nothing() {
+        let text = render_config(&server(), &[site()], &PanelPaths::default()).unwrap().text;
+        assert!(!text.contains("deny-list") && !text.contains("label="), "{text}");
+    }
+
+    #[test]
+    fn site_lists_and_the_exempt_list_are_written_exactly() {
+        let mut srv = server();
+        srv.deny_list_exempt = Some("/etc/miraserve/lists/exempt.list".into());
+        let out = render_server(&srv, None).unwrap();
+        assert!(out.contains("    deny-list-exempt \"/etc/miraserve/lists/exempt.list\"\n"), "{out}");
+        let mut s = site();
+        s.deny_lists = vec![dl("feeds", "feeds"), dl("blocks", "blocks"), dl("site-x", "site")];
+        let text = render_site(&s, &PanelPaths::default()).unwrap();
+        assert!(
+            text.contains("    deny-list \"/etc/miraserve/lists/feeds.list\" label=\"feeds\"\n    deny-list \"/etc/miraserve/lists/blocks.list\" label=\"blocks\"\n    deny-list \"/etc/miraserve/lists/site-x.list\" label=\"site\"\n"),
+            "{text}"
+        );
+        // A suspended site keeps its lists.
+        s.suspended = true;
+        assert!(render_site(&s, &PanelPaths { suspended_root: Some("/opt/s".into()), acme_webroot: None }).unwrap().contains("label=\"site\""));
+        // The names that only redirect refuse the same addresses.
+        let mut w = site();
+        w.hosts = vec!["a.com".into(), "www.a.com".into()];
+        w.host_redirect = Some(crate::model::HostRedirect { hosts: vec!["www.a.com".into()], target: "https://a.com{uri}".into(), status: 301 });
+        w.deny_lists = vec![dl("feeds", "feeds")];
+        let text = render_config(&server(), &[w], &PanelPaths::default()).unwrap().text;
+        assert_eq!(text.matches("deny-list \"/etc/miraserve/lists/feeds.list\" label=\"feeds\"").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn bad_lists_are_refused() {
+        let mut s = site();
+        s.deny_lists = (0..5).map(|i| dl(&format!("l{i}"), &format!("x{i}"))).collect();
+        assert!(render_site(&s, &PanelPaths::default()).is_err(), "more than 4 on a site");
+        s.deny_lists = vec![dl("feeds", "a"), dl("feeds", "b")];
+        assert!(render_site(&s, &PanelPaths::default()).is_err(), "the same file twice");
+        s.deny_lists = vec![dl("feeds", "a"), dl("blocks", "a")];
+        assert!(render_site(&s, &PanelPaths::default()).is_err(), "the same label twice");
+        for (path, label) in [
+            ("/etc/miraserve/feeds.list", "x"),
+            ("/etc/miraserve/lists/../shadow.list", "x"),
+            ("/etc/miraserve/lists/sub/x.list", "x"),
+            ("/etc/miraserve/lists/.x.list", "x"),
+            ("/etc/miraserve/lists/x.txt", "x"),
+            ("/etc/miraserve/lists/X.list", "x"),
+            ("/etc/miraserve/lists/x\".list", "x"),
+            ("/etc/miraserve/lists/x.list", ""),
+            ("/etc/miraserve/lists/x.list", "Has Space"),
+            ("/etc/miraserve/lists/x.list", "-x"),
+            ("/etc/miraserve/lists/x.list", &"x".repeat(33)),
+        ] {
+            s.deny_lists = vec![DenyList { path: path.into(), label: label.into() }];
+            assert!(render_site(&s, &PanelPaths::default()).is_err(), "{path:?} {label:?}");
+        }
+        let mut srv = server();
+        srv.deny_list_exempt = Some("/tmp/exempt.list".into());
+        assert!(render_server(&srv, None).is_err(), "the exempt list outside the folder");
+    }
+
+    /// Reloads take new lists: they are no start-only setting.
+    #[test]
+    fn lists_are_not_start_only() {
+        let mut srv = server();
+        let before = srv.restart_fingerprint();
+        srv.deny_list_exempt = Some("/etc/miraserve/lists/exempt.list".into());
+        assert_eq!(before, srv.restart_fingerprint());
+    }
+
+    /// A labelled deny rule with a header condition, as the panel writes a
+    /// User-Agent rule; labels are checked and unique per site.
+    #[test]
+    fn rewrite_labels_are_written_and_checked() {
+        let mut s = site();
+        let mut r = RewriteRule::new("^/", RewriteAction::Deny { status: 403 });
+        r.label = Some("bp-12".into());
+        r.conds = vec![RewriteCond::header("User-Agent", "(?i)badbot", false)];
+        s.rewrites = vec![r.clone()];
+        let text = render_site(&s, &PanelPaths::default()).unwrap();
+        assert!(text.contains("        rule \"^/\" deny=403 label=\"bp-12\" {\n            header \"User-Agent\" \"(?i)badbot\"\n        }\n"), "{text}");
+        s.rewrites = vec![r.clone(), r.clone()];
+        assert!(render_site(&s, &PanelPaths::default()).is_err(), "a label twice");
+        r.label = Some("Bad Label".into());
+        s.rewrites = vec![r];
+        assert!(render_site(&s, &PanelPaths::default()).is_err(), "a bad label");
+    }
 }

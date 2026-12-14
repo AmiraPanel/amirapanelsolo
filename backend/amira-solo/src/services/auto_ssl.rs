@@ -207,6 +207,12 @@ impl Worker {
                 tracing::info!(domain = %domain.domain, "AutoSSL: the domain was deleted; no certificate is requested");
                 Outcome::Skipped
             }
+            // MiraServe could not be asked what it supports (nothing is
+            // written meanwhile): not ready, asked again soon.
+            Err(crate::error::AppError::Unavailable(why)) => {
+                tracing::warn!(domain = %domain.domain, reason = %why, "AutoSSL: the web server is not ready; trying again shortly");
+                Outcome::NotReady
+            }
             Err(e) if is_transient(&e.to_string()) => {
                 // Let's Encrypt was slow or unreachable ("timed out waiting for an order
                 // update", panel.example-hosting.com 2026-11-07): try again soon, not in a day.

@@ -453,6 +453,11 @@ ${AMIRA_USER} ALL=(root) NOPASSWD: ${MIRASERVE_CERT_HELPER} remove [a-z0-9_]*
 # (the site and the source come on standard input; the helper checks both).
 ${AMIRA_USER} ALL=(root) NOPASSWD: ${MIRASERVE_CERT_HELPER} auth-copy
 ${AMIRA_USER} ALL=(root) NOPASSWD: ${MIRASERVE_CERT_HELPER} auth-remove
+# Address lists (MiraServe 0.1.11 deny-list): the verb alone, no arguments.
+# list-write takes the kind and the list on standard input and checks every
+# line; list-prune removes the files no configuration names any more.
+${AMIRA_USER} ALL=(root) NOPASSWD: ${MIRASERVE_CERT_HELPER} list-write
+${AMIRA_USER} ALL=(root) NOPASSWD: ${MIRASERVE_CERT_HELPER} list-prune
 EOF
     if visudo -cf "$tmp" >/dev/null; then
         install -o root -g root -m 0440 "$tmp" "$MIRASERVE_SUDOERS" || return 1
@@ -483,6 +488,17 @@ miraserve_acme_webroot() {
         "${AMIRA_HOME}/acme-webroot/.well-known/acme-challenge"
 }
 
+# miraserve_lists_dir: /etc/miraserve/lists, root:miraserve 0750 — the one
+# folder MiraServe 0.1.11 reads address lists from (files root:miraserve
+# 0640, written by the certificate helper's list-write). A link in its place
+# is removed first. MiraServe grants it read-only at start when it exists,
+# so it is made before MiraServe (re)starts.
+miraserve_lists_dir() {
+    local d=/etc/miraserve/lists
+    [[ ! -L "$d" ]] || rm -f -- "$d"
+    install -d -o root -g "$MIRASERVE_USER" -m 0750 "$d"
+}
+
 # miraserve_runtime_refresh <lib dir>: everything of MiraServe's runtime a
 # new panel needs, the same for an install and an upgrade: helper, its
 # folders, the sudoers file, the ACME webroot, protected links.
@@ -509,6 +525,9 @@ miraserve_runtime_refresh() {
     install -d -o root -g "$MIRASERVE_USER" -m 0750 "$MIRASERVE_CERT_DIR" || return 1
     install -d -o root -g root -m 0755 /etc/miraserve || return 1
     install -d -o root -g "$MIRASERVE_USER" -m 0750 /etc/miraserve/auth || return 1
+    # Address lists (MiraServe 0.1.11): MiraServe grants this folder at
+    # start only when it exists then (made before MiraServe (re)starts).
+    miraserve_lists_dir || return 1
     miraserve_acme_webroot || return 1
     miraserve_protected_links || return 1
     miraserve_site_logs || return 1
@@ -826,6 +845,8 @@ HTML
     # before any configuration names one; only the helper writes in it.
     install -d -o root -g root -m 0755 /etc/miraserve || return 1
     install -d -o root -g "$MIRASERVE_USER" -m 0750 /etc/miraserve/auth || return 1
+    # Address lists: granted by MiraServe at start only when it exists.
+    miraserve_lists_dir || return 1
     rm -f /usr/local/lib/amira-solo/miraserve-grant.sh
     # ACLs of an earlier build of this variant on the panel's key files.
     # -P: no link followed, a link given as the folder itself skipped.
@@ -862,6 +883,13 @@ HTML
     # rewrites the file from its records at every start and every change.
     if [[ ! -L "$MIRASERVE_CONF" && ! -s "$MIRASERVE_CONF" ]]; then
         log_step "Writing the first MiraServe configuration..."
+        _miraserve_write_bootstrap_config
+    elif [[ "${MIRASERVE_NO_START:-0}" == "1" && ! -L "$MIRASERVE_CONF" ]] \
+        && ! sudo -u "$MIRASERVE_USER" "$MIRASERVE_BIN_DEST" check --fs "$MIRASERVE_CONF" >/dev/null 2>&1; then
+        # A switch to MiraServe (not running): the file is the one an
+        # earlier MiraServe period left, written for another binary. The
+        # switch writes every site again next; start from the first one.
+        log_info "The MiraServe configuration left by an earlier switch does not suit this binary: writing the first configuration (every site is written again next)"
         _miraserve_write_bootstrap_config
     fi
     # The folder is the panel's: never follow a link it put there.
@@ -1141,9 +1169,21 @@ EOF
 
 # Append `[web]` to solo.toml (called by lib/setup.sh, variant only).
 miraserve_configure_solo_toml() {
-    local config_file="$1" hosts="" name
+    local config_file="$1" hosts="" name port
     # Read without following a link.
     safe_fs read "$config_file" - - 2>/dev/null | grep -q '^\[web\]' && return 0
+    # The panel's own port as solo.toml has it (`[panel] port`, an install
+    # with another port than 3080), else the installer's.
+    port="$(safe_fs read "$config_file" - - 2>/dev/null | /usr/bin/python3 -I -c '
+import sys, tomllib
+try:
+    p = tomllib.loads(sys.stdin.read()).get("panel", {}).get("port")
+except Exception:
+    p = None
+if isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535:
+    print(p)
+' 2>/dev/null)"
+    port="${port:-${PANEL_PORT}}"
     while read -r name; do
         hosts="${hosts}${hosts:+, }\"${name}\""
     done < <(_miraserve_panel_names)
@@ -1159,7 +1199,7 @@ binary = "${MIRASERVE_BIN_DEST}"
 config_path = "${MIRASERVE_CONF}"
 pid_file = "${MIRASERVE_PID}"
 run_as = "${MIRASERVE_USER}"
-panel_port = ${PANEL_PORT}
+panel_port = ${port}
 panel_hosts = [${hosts}]
 landlock = true
 # HTTP/3 (UDP 443): off by default. To use it: true, \`ufw allow 443/udp\`, restart the panel.

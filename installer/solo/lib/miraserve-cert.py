@@ -6,6 +6,8 @@
     miraserve-cert remove  <site>
     miraserve-cert auth-copy     (standard input: "site <site>" / "from <file>")
     miraserve-cert auth-remove   (standard input: "site <site>")
+    miraserve-cert list-write    (standard input: "kind <kind>", then the list)
+    miraserve-cert list-prune    (no input)
 
 auth-copy: the users file of a password-
 protected site. MiraServe reads it from /etc/miraserve/auth/<site>.htpasswd,
@@ -234,8 +236,10 @@ def referenced_generations(site):
             try:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     continue
+                if os.fstat(fd).st_size > CONF_MAX_BYTES:
+                    return None
                 with os.fdopen(os.dup(fd), "rb") as f:
-                    text = f.read(64 * 1024 * 1024).decode("utf-8", "replace")
+                    text = f.read(CONF_MAX_BYTES).decode("utf-8", "replace")
                 found.update(pattern.findall(text))
             finally:
                 os.close(fd)
@@ -401,8 +405,274 @@ def auth_main(verb, args, is_root):
         os.close(fd)
 
 
+# ── address lists (MiraServe 0.1.11 `deny-list` / `deny-list-exempt`) ──────
+# MiraServe reads lists from ONE folder, /etc/miraserve/lists, root:miraserve
+# 0750 with files root:miraserve 0640 under root-owned parents nobody else
+# can write (E321 otherwise) — the panel user cannot write there. The panel
+# renders a list from its database and hands it over on standard input; the
+# folder, the name and every line are fixed here. A file is named after its
+# content (`<kind>-<16 hex of SHA-256>.list`) and never changed, so the
+# configuration that names a file says exactly what is enforced, its
+# roll-back included. `list-prune` removes what no file in MiraServe's
+# configuration folder names any more.
+
+LISTS_DIR = "/etc/miraserve/lists"
+LIST_KIND_RE = re.compile(r"^(exempt|feeds|blocks|site-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
+LIST_FILE_RE = re.compile(r"(?:exempt|feeds|blocks|site-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})-[0-9a-f]{16}\.list")
+LIST_MAX = 1_000_000
+EXEMPT_MAX = 4096
+LIST_BYTES = 64 << 20
+LIST_COMMENT_RE = re.compile(r"^#[\x20-\x7e]{0,500}$")
+# A file written (or reused) this recently stays even when no configuration
+# names it yet (written just before the apply that names it).
+LIST_GRACE_SECONDS = 15 * 60
+# The folder holds at most this much (several generations of the largest
+# lists); a write beyond is refused.
+LISTS_MAX_FILES = 512
+LISTS_MAX_TOTAL = 768 << 20
+# The configuration files that can name a list: the running one, its
+# roll-back copy, the checked candidate, and the applier's temporary file
+# just before it becomes the running one. Nothing else is read, and each
+# only up to its cap.
+CONF_NAMES = ("miraserve.kdl", "miraserve.kdl.prev", "candidate.kdl")
+CONF_TMP_RE = re.compile(r"^\.amira-new-[0-9]{1,10}-[0-9]{1,20}\.kdl$")
+CONF_MAX_FILES = 12
+CONF_MAX_BYTES = 16 << 20
+
+
+def list_entries(text, limit):
+    """Every line empty, a `#` comment or ONE address or network in canonical
+    form (host bits clear, lower case, a single address without /32 or /128),
+    no prefix shorter than /8 (IPv4) or /16 (IPv6). Refuses the whole file on
+    the first bad line; returns the number of entries."""
+    import ipaddress
+    if text and not text.endswith("\n"):
+        refuse("the list does not end with a newline")
+    count = 0
+    for n, line in enumerate(text.split("\n")[:-1] if text else [], 1):
+        if line == "":
+            continue
+        if line.startswith("#"):
+            if not LIST_COMMENT_RE.match(line):
+                refuse(f"line {n}: a comment holds a control character or is too long")
+            continue
+        if len(line) > 64 or not re.fullmatch(r"[0-9a-f.:/]+", line):
+            refuse(f"line {n}: not an address or network")
+        try:
+            net = ipaddress.ip_network(line, strict=True)
+        except ValueError:
+            refuse(f"line {n}: not an address or network (or host bits set)")
+        canon = str(net.network_address) if net.prefixlen == net.max_prefixlen else str(net)
+        if line != canon:
+            refuse(f"line {n}: not in canonical form (expected {canon})")
+        if net.prefixlen < (8 if net.version == 4 else 16):
+            refuse(f"line {n}: a prefix shorter than /{8 if net.version == 4 else 16}")
+        count += 1
+        if count > limit:
+            refuse(f"more than {limit} entries")
+    return count
+
+
+def lists_dir_fd(gid, is_root):
+    """/etc/miraserve/lists, opened without following links; created or
+    repaired root:miraserve 0750. /etc/miraserve must be root's and writable
+    by nobody else (MiraServe refuses lists below such a folder: E321)."""
+    parent = os.path.dirname(LISTS_DIR)
+    os.makedirs(parent, mode=0o755, exist_ok=True)
+    pfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        st = os.fstat(pfd)
+        if st.st_mode & 0o022 or (is_root and st.st_uid != 0):
+            refuse(f"{parent} is not root's alone: re-run the installer")
+        try:
+            os.mkdir(os.path.basename(LISTS_DIR), 0o750, dir_fd=pfd)
+        except FileExistsError:
+            pass
+        fd = os.open(os.path.basename(LISTS_DIR), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=pfd)
+    except OSError as e:
+        refuse(f"{LISTS_DIR} cannot be opened or is a symbolic link ({e.strerror})")
+    finally:
+        os.close(pfd)
+    st = os.fstat(fd)
+    if is_root and (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, gid, 0o750):
+        os.fchown(fd, 0, gid)
+        os.fchmod(fd, 0o750)
+        st = os.fstat(fd)
+    if (is_root and st.st_uid != 0) or st.st_mode & 0o022:
+        os.close(fd)
+        refuse(f"{LISTS_DIR} is not root's or is writable by others")
+    return fd
+
+
+def list_is_current(dirfd, fname, data, gid, is_root):
+    """Whether `fname` is a regular single-link root:miraserve 0640 file
+    holding exactly `data` (anything else at the name is replaced)."""
+    try:
+        st = os.stat(fname, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISDIR(st.st_mode):
+        refuse(f"{LISTS_DIR}/{fname} is a folder")
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o640:
+        return False
+    if is_root and (st.st_uid, st.st_gid) != (0, gid):
+        return False
+    fd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+    try:
+        with os.fdopen(os.dup(fd), "rb") as f:
+            return f.read(LIST_BYTES + 1) == data
+    finally:
+        os.close(fd)
+
+
+def list_write(gid, is_root):
+    raw = sys.stdin.buffer.read(LIST_BYTES + 4097)
+    head, sep, data = raw.partition(b"\n")
+    if not sep or not head.startswith(b"kind "):
+        refuse("standard input must start with a line \"kind <kind>\"")
+    kind = head[5:].decode("ascii", "replace")
+    if not LIST_KIND_RE.match(kind):
+        refuse(f"not an address list kind: {kind!r}")
+    if len(data) > LIST_BYTES:
+        refuse("the list is too large")
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        refuse("the list is not ASCII")
+    list_entries(text, EXEMPT_MAX if kind == "exempt" else LIST_MAX)
+    import hashlib
+    fname = f"{kind}-{hashlib.sha256(data).hexdigest()[:16]}.list"
+    fd = lists_dir_fd(gid, is_root)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not list_is_current(fd, fname, data, gid, is_root):
+            files, total = 0, 0
+            for entry in os.listdir(fd):
+                try:
+                    st = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                files += 1
+                total += st.st_size
+            if files + 1 > LISTS_MAX_FILES or total + len(data) > LISTS_MAX_TOTAL:
+                refuse(f"{LISTS_DIR} holds {files} files of {total} bytes: no more lists until old ones are pruned")
+            try:
+                write_atomic(fd, fname, data, gid, is_root)
+            except OSError as e:
+                refuse(f"the list could not be written: {type(e).__name__}: {e}")
+        else:
+            # Kept: the grace period counts from now.
+            os.utime(fname, dir_fd=fd, follow_symlinks=False)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    print(fname)
+    return 0
+
+
+def lists_named():
+    """List file names some file in MiraServe's configuration folder names
+    (the running file, its `.prev`, a candidate being checked). None when
+    the folder cannot be read (then nothing is removed)."""
+    found = set()
+    try:
+        conf = os.open(CONF_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return found
+    except OSError:
+        return None
+    # The configuration names the real folder (also under --test-root).
+    pattern = re.compile(re.escape("/etc/miraserve/lists/") + "(" + LIST_FILE_RE.pattern + ")")
+    try:
+        # Candidates first, then the running file, its `.prev` last: a
+        # candidate renamed into place while this reads is read as the
+        # running file, and a running file moved to `.prev` meanwhile is
+        # read as the `.prev`.
+        last = {"miraserve.kdl": 1, "miraserve.kdl.prev": 2}
+        names = sorted((e for e in os.listdir(conf) if e in CONF_NAMES or CONF_TMP_RE.match(e)), key=lambda e: (last.get(e, 0), e))
+        if len(names) > CONF_MAX_FILES:
+            return None
+        for entry in names:
+            # Fail closed: only a file that is gone (a candidate already
+            # renamed) is skipped; anything that cannot be read whole —
+            # a link, another kind of file, one over the cap — keeps every list.
+            try:
+                fd = os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=conf)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > CONF_MAX_BYTES:
+                    return None
+                with os.fdopen(os.dup(fd), "rb") as f:
+                    data = f.read(CONF_MAX_BYTES + 1)
+                if len(data) > CONF_MAX_BYTES:
+                    return None
+                found.update(pattern.findall(data.decode("utf-8", "replace")))
+            finally:
+                os.close(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(conf)
+    return found
+
+
+def list_prune(gid, is_root):
+    fd = lists_dir_fd(gid, is_root)
+    removed = []
+    try:
+        # Under the folder's lock, as every write: what is named is read
+        # after any write in progress.
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        keep = lists_named()
+        if keep is None:
+            refuse("MiraServe's configuration folder cannot be read (or holds unexpected files): the lists are kept")
+        now = time.time()
+        for name in sorted(os.listdir(fd)):
+            if name in keep:
+                continue
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                continue
+            stale_tmp = name.startswith(".") and name.endswith(".tmp")
+            if not (LIST_FILE_RE.fullmatch(name) or stale_tmp):
+                continue
+            if now - st.st_mtime < LIST_GRACE_SECONDS:
+                continue
+            try:
+                os.unlink(name, dir_fd=fd)
+                removed.append(name)
+            except FileNotFoundError:
+                pass
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    for name in removed:
+        print(name)
+    return 0
+
+
+def lists_main(verb, args, is_root):
+    if args:
+        refuse(f"usage: miraserve-cert {verb} (no arguments)")
+    gid = 0
+    if is_root:
+        import grp
+        try:
+            gid = grp.getgrnam(SERVER_GROUP).gr_gid
+        except KeyError as e:
+            refuse(f"missing group: {e}")
+    return list_write(gid, is_root) if verb == "list-write" else list_prune(gid, is_root)
+
+
 def main():
-    global SOURCE_BASE, DEST_BASE, AUTH_SOURCE_BASE, AUTH_DIR, CONF_DIR
+    global SOURCE_BASE, DEST_BASE, AUTH_SOURCE_BASE, AUTH_DIR, CONF_DIR, LISTS_DIR
     args = sys.argv[1:]
     is_root = os.geteuid() == 0
     # Tests only, and never as root: `--test-root DIR` moves both trees under DIR.
@@ -414,11 +684,14 @@ def main():
         AUTH_SOURCE_BASE = os.path.realpath(args[1]) + AUTH_SOURCE_BASE
         AUTH_DIR = os.path.realpath(args[1]) + AUTH_DIR
         CONF_DIR = os.path.realpath(args[1]) + CONF_DIR
+        LISTS_DIR = os.path.realpath(args[1]) + LISTS_DIR
         args = args[2:]
     elif not is_root:
         refuse("must be run as root")
     if args and args[0] in ("auth-copy", "auth-remove"):
         return auth_main(args[0], args[1:], is_root)
+    if args and args[0] in ("list-write", "list-prune"):
+        return lists_main(args[0], args[1:], is_root)
 
     if len(args) != 2 or args[0] not in ("install", "remove") or len(args[1]) > 253 or not SITE_RE.match(args[1]):
         refuse("usage: miraserve-cert install <site> | remove <site>")

@@ -72,6 +72,8 @@ pub async fn active_rules(db: &PgPool) -> Result<Vec<BotProtectionRule>, AppErro
 
 
 
+
+
 // ---------------------------------------------------------------------------
 // Rule generation -- nginx variables
 // ---------------------------------------------------------------------------
@@ -236,6 +238,23 @@ pub async fn render_active(db: &PgPool) -> Result<(String, Vec<(String, bool)>, 
         .map_err(|e| AppError::Internal(format!("network lookup failed: {e}")))?;
     }
     Ok(render_rules_with(&rules, &ctx))
+}
+
+/// The active rules Nginx's renderer leaves out ([`render_active`]: more
+/// than its 500 rules, an invalid pattern, a website or network that is
+/// gone), one line each — what a switch to Nginx would not carry.
+pub async fn nginx_losses(db: &PgPool) -> Result<Vec<String>, AppError> {
+    let (text, _, skipped) = render_active(db).await?;
+    if skipped == 0 {
+        return Ok(Vec::new());
+    }
+    Ok(skipped_lines(&text))
+}
+
+/// The `# Skipped …` lines of a rendered guard text, without the `# `. Pure.
+#[must_use]
+pub fn skipped_lines(text: &str) -> Vec<String> {
+    text.lines().filter_map(|l| l.trim().strip_prefix("# Skipped ")).map(|l| format!("bot protection rule {l}")).collect()
 }
 
 /// Auto-protect's address blocks rendered as one rule per website (or one
@@ -474,6 +493,7 @@ mod tests {
         // never widened to every site or every address.
         let (text, verdict, skipped) = render_rules(&[on_site.clone(), net.clone()]);
         assert_eq!((verdict.len(), skipped), (0, 2));
+        assert_eq!(skipped_lines(&text).len(), 2, "{text}");
         assert!(text.contains("its website is gone"));
         assert!(text.contains("address ranges of AS64500 unknown"));
 

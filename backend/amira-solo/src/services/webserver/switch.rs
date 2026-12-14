@@ -308,6 +308,64 @@ async fn reconcile_target(
 
 /// Write every site for `target` (the process must be initialised for it:
 /// [`super::init_as`]) and test the result. Nothing is started or reloaded.
+/// Website (lower case) → the paths the AI Security Guard denies there: its
+/// executed `deny_web_path` actions — what either web server enforces
+/// (Nginx: `guard-exposed.conf`; MiraServe: refusal rules). Only paths
+/// `amira_guard::exposure::safe_url_path` takes. A database without the
+/// guard's tables (Community before them) has none.
+pub async fn guard_paths(db: &PgPool) -> Result<std::collections::BTreeMap<String, Vec<String>>, AppError> {
+    let rows: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT lower(target->>'site'), target->>'path' FROM guard_actions \
+         WHERE action_type = 'deny_web_path' AND status = 'executed' AND target->>'site' IS NOT NULL AND target->>'path' IS NOT NULL ORDER BY 1, 2",
+    )
+    .fetch_all(db)
+    .await;
+    let rows = match rows {
+        Ok(r) => r,
+        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("42P01") => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for (site, path) in rows {
+        if amira_guard::exposure::safe_url_path(&path) {
+            let v = out.entry(site).or_default();
+            if !v.contains(&path) {
+                v.push(path);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The AI Security Guard's denied paths written for the target, for every
+/// site (a site without any loses an older set): MiraServe's refusal rules
+/// in its record, or Nginx's `guard-exposed.conf`. Nothing is reloaded (the
+/// switch starts or reloads the target). The sites that failed, and why.
+async fn carry_guard_paths(paths: &crate::config::PathsConfig, db: &PgPool, target: WebServer, domains: &[String]) -> Vec<(String, String)> {
+    let all = match guard_paths(db).await {
+        Ok(a) => a,
+        Err(e) => return vec![("(AI Security Guard)".to_owned(), format!("its blocked paths could not be read ({e})"))],
+    };
+    let mut failed = Vec::new();
+    for domain in domains {
+        let want = all.get(&domain.to_ascii_lowercase()).cloned().unwrap_or_default();
+        let r = match target {
+            WebServer::MiraServe => miraserve::set_guard_paths(domain, &want).await.map(|_| ()),
+            WebServer::Nginx => match amira_guard::exposure::nginx_guard_snippet(&want) {
+                Some(snippet) => crate::services::nginx_includes::write_include_unchecked(paths, domain, GUARD_SECTION, &snippet).await,
+                None => crate::services::nginx_includes::remove_include(paths, domain, GUARD_SECTION).await,
+            },
+        };
+        if let Err(e) = r {
+            failed.push((domain.clone(), format!("the AI Security Guard's blocked paths ({}) not carried over ({e})", want.join(", "))));
+        }
+    }
+    failed
+}
+
+/// The guard's per-site Nginx snippet (`guard::executors::GUARD_SNIPPET_SECTION`).
+const GUARD_SECTION: &str = "guard-exposed";
+
 pub async fn convert(config: &Config, db: &PgPool, target: WebServer) -> Result<Report, AppError> {
     if super::current() != target {
         return Err(AppError::Internal("the process is not initialised for the target web server".to_owned()));
@@ -436,13 +494,63 @@ pub async fn convert(config: &Config, db: &PgPool, target: WebServer) -> Result<
         }
         Err(e) => report.failed.push(("(password protection)".to_owned(), format!("could not be read: {e}"))),
     }
+    // IP block lists and Bot Protection rules, whatever their kind: carried
+    // over, or each one that is not is listed (a loss unless accepted).
+    // Always reconciled, also when nothing is stored: what an earlier stay
+    // on the target left (its lists, its guard files) never comes back.
     let blocklists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ip_blocklists WHERE is_active").fetch_one(db).await.unwrap_or(0);
-    if blocklists > 0 {
-        if target == WebServer::MiraServe && !miraserve::uses().access {
-            lost(&mut report, "(every site)", "IP block lists: the installed MiraServe does not enforce them".to_owned());
-        } else if let Err(e) = crate::services::web_guard::apply(db, paths).await {
-            lost(&mut report, "(every site)", format!("IP block lists not applied ({e})"));
+    let rules: Vec<String> = sqlx::query_scalar("SELECT name FROM bot_protection_rules WHERE is_active AND (expires_at IS NULL OR expires_at > NOW()) ORDER BY 1").fetch_all(db).await.unwrap_or_default();
+    if target == WebServer::MiraServe && !crate::services::ip_filters::lists_available() {
+        // MiraServe without address lists: the block lists as `access`
+        // lines (0.1.0+), no rule at all; address lists stored by an
+        // earlier MiraServe period are not written by this binary: cleared.
+        let access = miraserve::uses().access && !miraserve::lists_switched_off();
+        if let Err(e) = miraserve::clear_guard(!access).await {
+            report.failed.push(("(address lists)".to_owned(), format!("the address lists of an earlier MiraServe period could not be cleared: {e}")));
         }
+        for name in &rules {
+            lost(&mut report, "(every site)", format!("bot protection rule {name}: the installed MiraServe does not enforce it (it needs 0.1.11 or later)"));
+        }
+        if !access {
+            if blocklists > 0 {
+                lost(&mut report, "(every site)", "IP block lists: the installed MiraServe does not enforce them".to_owned());
+            }
+        } else if let Err(e) = crate::services::web_guard::apply(db, paths).await {
+            if blocklists > 0 {
+                lost(&mut report, "(every site)", format!("IP block lists not applied ({e})"));
+            } else {
+                report.failed.push(("(IP block lists)".to_owned(), format!("the empty block list could not be written ({e})")));
+            }
+        }
+    } else {
+        // Nginx leaves out rules beyond its 500 (MiraServe takes more) and
+        // rules it cannot compile: each is a loss.
+        if target == WebServer::Nginx {
+            match crate::services::bot_protection::nginx_losses(db).await {
+                Ok(l) => {
+                    for line in l {
+                        lost(&mut report, "(every site)", line);
+                    }
+                }
+                Err(e) => report.failed.push(("(bot protection)".to_owned(), format!("the rules Nginx takes could not be checked: {e}"))),
+            }
+        }
+        match crate::services::web_guard::apply(db, paths).await {
+            Ok(_) => {
+                if target == WebServer::MiraServe {
+                    for n in crate::services::ip_filters::not_enforced().into_iter().filter(|n| !n.shadowed_by_allow) {
+                        lost(&mut report, "(every site)", format!("{}: not enforced by MiraServe ({})", n.name, n.reason));
+                    }
+                }
+            }
+            Err(e) if blocklists > 0 || !rules.is_empty() => lost(&mut report, "(every site)", format!("IP block lists and bot protection rules not applied ({e})")),
+            Err(e) => report.failed.push(("(IP block lists)".to_owned(), format!("the empty block lists and rules could not be written ({e})"))),
+        }
+    }
+    // The AI Security Guard's blocked paths, both ways.
+    let domains: Vec<String> = sqlx::query_scalar("SELECT domain FROM domains ORDER BY 1").fetch_all(db).await.unwrap_or_default();
+    for (domain, what) in carry_guard_paths(paths, db, target, &domains).await {
+        lost(&mut report, &domain, what);
     }
 
     // Load balancers: backends, strategy and health check from their tables.
@@ -471,7 +579,8 @@ pub async fn convert(config: &Config, db: &PgPool, target: WebServer) -> Result<
     }
 
     if target == WebServer::MiraServe {
-        report.notes.push("Nginx-only features (password protection of a subfolder, page cache, WAF, IP rules, custom snippets) are not served by MiraServe; their settings stay in the database. A whole site protected by a password is served.".to_owned());
+        let ip = if crate::services::ip_filters::lists_available() { "" } else { ", IP rules" };
+        report.notes.push(format!("Nginx-only features (password protection of a subfolder, page cache, WAF{ip}, custom snippets) are not served by MiraServe; their settings stay in the database. A whole site protected by a password is served."));
         // The file MiraServe starts with (Nginx may still hold the ports:
         // nothing is started here).
         for rejected in miraserve::write_config().await? {
@@ -479,6 +588,14 @@ pub async fn convert(config: &Config, db: &PgPool, target: WebServer) -> Result<
             report.failed.push((domain, rejected));
         }
     } else {
+        // Nginx's trusted proxies (Cloudflare's ranges, a tunnel's loopback),
+        // as the panel has them: written while MiraServe served they may be
+        // old, and Nginx would see every tunnel visitor as 127.0.0.1. Last,
+        // once every other Nginx file is written (the helper tests the
+        // whole configuration).
+        if let Err(e) = crate::services::cloudflare_tunnel::write_real_ip_nginx(db).await {
+            report.failed.push(("(trusted proxies)".to_owned(), format!("Nginx's trusted proxy list could not be written: {e}")));
+        }
         // `nginx -t` on what was written.
         nginx::test_nginx_config().await?;
     }

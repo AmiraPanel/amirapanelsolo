@@ -25,6 +25,9 @@ pub async fn log_action(
     ip_address: Option<&str>,
     user_agent: Option<&str>,
 ) {
+    // No known address (`"unknown"`, a value that is not one) is stored as
+    // none: the inet column never refuses the whole entry.
+    let ip_address = ip_address.filter(|ip| ip.trim().parse::<std::net::IpAddr>().is_ok());
     let result = sqlx::query(
         r#"
         INSERT INTO audit_log (account_id, action, resource_type, resource_id,

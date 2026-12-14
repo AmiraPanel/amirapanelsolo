@@ -2458,16 +2458,52 @@ def open_read(path):
     return fd
 
 
+def read_nofollow(path, cap=CONTENT_CAP):
+    """`read_all`, but the last component is never followed, in any tree
+    (a root-only tree too): a link is refused. The `mv` of a managed file
+    reads its source this way (its callers move regular temporary files)."""
+    dfd, name = parent_fd(path)
+    try:
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dfd)
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                die(f"refused path {path!r}: it is a symbolic link")
+            raise
+    finally:
+        os.close(dfd)
+    try:
+        regular_or_die(fd, path)
+        fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        chunks, total = [], 0
+        while True:
+            c = os.read(fd, 1 << 16)
+            if not c:
+                break
+            total += len(c)
+            if total > cap:
+                die(f"refused {path!r}: larger than {cap} bytes")
+            chunks.append(c)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def read_all(path, cap=CONTENT_CAP):
     fd = open_read(path)
     try:
         if os.fstat(fd).st_size > cap:
             die(f"refused {path!r}: larger than {cap} bytes")
-        chunks = []
+        # Bounded by what is read, not by the size seen first (a writer may
+        # grow the file meanwhile).
+        chunks, total = [], 0
         while True:
             c = os.read(fd, 1 << 16)
             if not c:
                 break
+            total += len(c)
+            if total > cap:
+                die(f"refused {path!r}: larger than {cap} bytes")
             chunks.append(c)
         return b"".join(chunks)
     finally:
@@ -2808,6 +2844,38 @@ def write_target(path, data, append=False, src_mode=None, checked=False):
         os.close(fd)
 
 
+def publish_checked(dst, data):
+    """Replace the managed root-tree file `dst` by exactly `data` (already
+    checked): a new sibling only this helper creates (a random name no
+    caller can address, O_EXCL, never through a link), the target's owner
+    and mode, synced, renamed over `dst`. The sibling goes on any failure."""
+    _k, _t, (o, g, m) = target_of(dst)
+    ddir, dname = parent_fd(dst)
+    tmp = f".amira-put-{os.urandom(8).hex()}.tmp"
+    renamed = False
+    try:
+        d = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600,
+                    dir_fd=ddir)
+        try:
+            regular_or_die(d, dst)
+            os.fchown(d, *owner_ids(f"{o}:{g}"))
+            os.fchmod(d, m if m is not None else 0o644)
+            write_all(d, data)
+            os.fsync(d)
+        finally:
+            os.close(d)
+        os.rename(tmp, dname, src_dir_fd=ddir, dst_dir_fd=ddir)
+        renamed = True
+        os.fsync(ddir)
+    finally:
+        if not renamed:
+            try:
+                os.unlink(tmp, dir_fd=ddir)
+            except FileNotFoundError:
+                pass
+        os.close(ddir)
+
+
 def native(prog, args):
     """Single-file operations, never following a link (all trees)."""
     if DRYRUN:
@@ -2928,7 +2996,34 @@ def native(prog, args):
         # Nothing is moved ONTO a temporary name in /etc/nginx.
         if temp and dst.startswith("/etc/nginx/"):
             die(f"refused: {dst} is a temporary name")
-        # Checked for the DESTINATION's kind whatever the source.
+        # A managed root-tree file: the bytes checked for the DESTINATION's
+        # kind are the bytes published — read once (never through a link),
+        # checked, written into a sibling only this helper creates and names
+        # (exclusive, no link followed, the target's owner and mode, synced)
+        # and renamed over the destination; the source goes afterwards. The
+        # caller's file is never renamed: what anyone writes into it after
+        # the check is not published.
+        if kind is not None and not temp and dst.startswith(ROOT_TREES):
+            if norm(src) == norm(dst):
+                die(f"refused: {src} is its own destination")
+            data = read_nofollow(src)
+            content_ok(kind, data.decode("utf-8", "replace"), dst)
+            # Effect tests only: another call writing into the source right
+            # after the check (scripts/solo-rootfs-harness.py).
+            if HARNESS and os.environ.get("AMIRA_ROOTFS_RACE_WRITE"):
+                with open(fs(src), "wb") as f:
+                    f.write(os.environ["AMIRA_ROOTFS_RACE_WRITE"].encode())
+            publish_checked(dst, data)
+            apply_attrs(dst)
+            sdir, sname = parent_fd(src)
+            try:
+                try:
+                    os.unlink(sname, dir_fd=sdir)
+                except FileNotFoundError:
+                    pass
+            finally:
+                os.close(sdir)
+            sys.exit(0)
         if kind is not None and not temp:
             content_ok(kind, read_all(src).decode("utf-8", "replace"), dst)
         sdir, sname = parent_fd(src)

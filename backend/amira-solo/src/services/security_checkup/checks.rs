@@ -1559,7 +1559,24 @@ pub fn waf_fix() -> FixOffer {
     )
 }
 
+/// What `protection.waf` says on MiraServe: there is no WAF engine there,
+/// whatever the panel's WAF setting says (it was saved under Nginx). Never
+/// a pass. Pure.
+#[must_use]
+pub fn waf_on_miraserve(setting_on: bool) -> Outcome {
+    let was = if setting_on { " The WAF setting saved under Nginx is on, but nothing enforces it with MiraServe." } else { "" };
+    Outcome::warn(
+        Severity::Low,
+        format!("No web application firewall: ModSecurity is not available with MiraServe (it runs only with Nginx).{was}"),
+        "MiraServe's own protections stay on (the WordPress preset, address lists, Bot Protection rules). For ModSecurity with the OWASP Core Rule Set, switch the web server to Nginx (Admin → Web server); or accept this item.",
+    )
+}
+
 async fn waf(ctx: &CheckupContext) -> CheckResult {
+    if crate::services::webserver::is_miraserve() {
+        let on = crate::services::modsecurity::get_config(&ctx.db).await.map(|c| c.enabled).unwrap_or(false);
+        return Ok(waf_on_miraserve(on));
+    }
     let cfg = crate::services::modsecurity::get_config(&ctx.db)
         .await
         .map_err(|e| e.to_string())?;
@@ -2838,5 +2855,23 @@ mod tests {
         let ports: Vec<u16> = PANEL_TCP_PORTS.iter().map(|(p, _)| *p).collect();
         assert!(ports.contains(&3080) && !ports.contains(&3083));
         assert_eq!(CODE_EDITOR_PORTS, (11000, 11999));
+    }
+}
+
+#[cfg(test)]
+mod waf_miraserve_tests {
+    use super::*;
+
+    /// MiraServe has no WAF engine: the item never passes, whatever the
+    /// setting saved under Nginx says, and offers no fix that would fail.
+    #[test]
+    fn the_waf_item_never_passes_on_miraserve() {
+        for on in [false, true] {
+            let o = waf_on_miraserve(on);
+            assert_eq!(o.status, crate::services::security_checkup::Status::Warn, "{on}");
+            assert!(o.finding.contains("not available with MiraServe"), "{}", o.finding);
+            assert_eq!(o.finding.contains("saved under Nginx is on"), on);
+            assert!(o.fix.is_none());
+        }
     }
 }

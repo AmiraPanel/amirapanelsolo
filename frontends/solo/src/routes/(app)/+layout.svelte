@@ -8,7 +8,15 @@
 	import LicenseGate from '$lib/components/license/license-gate.svelte';
 	import AiAssistant from '$lib/components/ai/ai-assistant.svelte';
 	import VariantUnavailable from '$lib/components/common/variant-unavailable.svelte';
-	import { getWebServer, variantFeatureForPath, type WebServerInfo } from '$lib/stores/web-server';
+	import { ApiRequestError } from '$lib/api/client';
+	import {
+		getWebServer,
+		fetchWebServer,
+		variantFeatureForPath,
+		WEB_SERVER_EVENT,
+		SWITCH_RUNNING_EVENT,
+		type WebServerInfo
+	} from '$lib/stores/web-server';
 	import { auth, type User } from '$lib/stores/auth';
 	import { branding, type BrandingState } from '$lib/stores/branding';
 	import { Toaster } from '$lib/components/ui/sonner';
@@ -294,8 +302,49 @@
 	// have show a notice instead, and a strip at the top says so.
 	let webServer = $state<WebServerInfo | null>(null);
 	let variantFeature = $derived(variantFeatureForPath(page.url.pathname, webServer));
+	// A switch between the web servers runs: every page says so, and the
+	// banner and greyed pages follow the new web server when it ends.
+	let switchPoll: ReturnType<typeof setTimeout> | null = null;
+	function watchSwitch() {
+		if (switchPoll) return;
+		const tick = async () => {
+			switchPoll = null;
+			try {
+				const info = await fetchWebServer();
+				if (info.switching) switchPoll = setTimeout(tick, 5000);
+			} catch (err) {
+				// Not this user's to ask (not an admin, outside the admin
+				// allowlist): the notice goes; nothing more to follow.
+				if (err instanceof ApiRequestError && (err.status === 401 || err.status === 403)) {
+					webServer = webServer ? { ...webServer, switching: false } : webServer;
+					return;
+				}
+				// The panel restarts during a switch (502, no answer): ask again.
+				switchPoll = setTimeout(tick, 5000);
+			}
+		};
+		switchPoll = setTimeout(tick, 3000);
+	}
 	onMount(() => {
-		getWebServer().then((info) => (webServer = info));
+		const onInfo = (e: Event) => {
+			webServer = (e as CustomEvent<WebServerInfo>).detail;
+			if (webServer?.switching) watchSwitch();
+		};
+		const onRunning = () => {
+			webServer = webServer ? { ...webServer, switching: true } : webServer;
+			watchSwitch();
+		};
+		window.addEventListener(WEB_SERVER_EVENT, onInfo);
+		window.addEventListener(SWITCH_RUNNING_EVENT, onRunning);
+		getWebServer().then((info) => {
+			webServer = info;
+			if (info.switching) watchSwitch();
+		});
+		return () => {
+			window.removeEventListener(WEB_SERVER_EVENT, onInfo);
+			window.removeEventListener(SWITCH_RUNNING_EVENT, onRunning);
+			if (switchPoll) clearTimeout(switchPoll);
+		};
 	});
 
 	// A Solo Full page opened in the Community edition (old bookmark, typed URL)
@@ -619,14 +668,32 @@
 		</header>
 
 		<!-- Page Content -->
-		<main class="min-w-0 flex-1 p-4 md:p-6">
+		<div class="min-w-0 flex-1 p-4 md:p-6">
+			{#if webServer?.switching}
+				<div
+					class="mb-4 rounded-md border border-blue-300 bg-blue-50 px-3 py-2 text-sm text-blue-900 dark:border-blue-700 dark:bg-blue-950 dark:text-blue-200"
+					role="status"
+					data-testid="web-server-switch-running"
+				>
+					The web server is being switched. Changes are refused until it is done (usually one to a few minutes);
+					this notice goes away by itself.
+					{#if currentUser?.role === 'admin'}
+						<a href="/admin/server/web-server" class="underline">Follow the switch</a>
+					{/if}
+				</div>
+			{/if}
 			{#if webServer?.staging}
 				<div
 					class="mb-4 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"
 					role="status"
 				>
 					Web server: MiraServe, our own memory-safe web server. A few features are not
-					available with it yet; Nginx remains available (amira-solo-switch-webserver nginx).
+					available with it yet;
+					{#if currentUser?.role === 'admin'}
+						<a href="/admin/server/web-server" class="underline">Nginx remains available</a>.
+					{:else}
+						Nginx remains available.
+					{/if}
 					{#if webServer.rejected_sites.length > 0}
 						<span class="mt-1 block font-medium">
 							MiraServe refused {webServer.rejected_sites.length} site(s); they are not served:
@@ -636,6 +703,12 @@
 					{#if webServer.site_warnings.length > 0}
 						<span class="mt-1 block">
 							{webServer.site_warnings.join(' · ')}
+						</span>
+					{/if}
+					{#if webServer.probe_failed && currentUser?.role === 'admin'}
+						<span class="mt-1 block font-medium">
+							The panel could not ask MiraServe what it supports (is the temporary folder full?).
+							No web server change is written until it answers (asked every minute).
 						</span>
 					{/if}
 				</div>
@@ -653,7 +726,7 @@
 					{@render children()}
 				{/if}
 			</LicenseGate>
-		</main>
+		</div>
 	</SidebarInset>
 	<Toaster />
 	<AiAssistant features={fullFeatures} checked={featuresChecked} />

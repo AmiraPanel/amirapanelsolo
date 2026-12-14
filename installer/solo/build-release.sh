@@ -57,30 +57,36 @@ if [[ -z "$MIRASERVE_BINARY" && "$NGINX_ONLY" != 1 ]]; then
     echo "       without it (installs then use Nginx)." >&2
     exit 1
 fi
-# The MiraServe this release ships: 0.1.10. Compared with 0.1.5, `check --fs`
-# also reports a PHP socket the server cannot use (W033; the panel leaves that
-# site out of the configuration) and Landlock support it cannot confirm
-# (W035, a notice), and path values with white space at either end are
-# refused (E202; the panel never writes one). Solo still writes the default
-# unit and does not turn the file cache on. Our own build of MiraServe 0.1.10
-# with `cargo +1.95.0 build --release --locked --bin miraserve`; the source is
-# public: https://github.com/MiraServe/miraserve (Apache-2.0 OR MIT);
-# binaries and checksums: https://miraserve.org/dl/v0.1.10/.
+# The MiraServe this release ships: 0.1.14. The panel uses its address lists
+# (`deny-list`, the IP blocklists and Bot Protection's address rules of every
+# site) and labelled rewrite rules (Bot Protection's User-Agent, Referer and
+# path rules) when `miraserve version` lists `deny-list`. The features 0.1.14
+# adds (security-log, security-mode, allow-list, server-rate-limit,
+# rate-limit-deny-field) are accepted in the probe but not used yet; the log
+# readers accept the `detect="…"` key its log lines may carry. Solo still
+# writes the default unit and does not turn the file cache on. The released
+# binary of the public tag v0.1.14 (684724a1), taken unchanged from the
+# x86_64-unknown-linux-gnu archive of the release (archive sha256
+# 68496b6ecda8c2e94f34db2cf7aa7c24efb830f1fc26d5222b77b546c3ad7b17); the
+# source is public: https://github.com/MiraServe/miraserve (Apache-2.0 OR
+# MIT); binaries and checksums:
+# https://github.com/MiraServe/miraserve/releases/tag/v0.1.14.
 # Another binary is refused unless AMIRA_MIRASERVE_ANY=1 (test builds only).
-MIRASERVE_EXPECTED_VERSION="0.1.10"
-MIRASERVE_EXPECTED_SHA256="e443c5cff8a182691fc7d56fee311b9520c230fd37fdb70639f434a11a50f6e9"
+MIRASERVE_EXPECTED_VERSION="0.1.14"
+MIRASERVE_EXPECTED_SHA256="ddb1a8ad6874c992a591d5d3a90d75622470074e9c2676139bb2af4a8038b0d0"
 # MiraServe's licence texts and third-party notices travel with its binary
 # (we distribute it): they must lie next to the binary given to
-# --with-miraserve, with these checksums (https://miraserve.org/dl/v0.1.10/;
-# the same files as in the MiraServe 0.1.10 source: vendor/h2/LICENSE is LICENSE-h2-MIT).
+# --with-miraserve, with these checksums (LICENSE-APACHE and LICENSE-MIT from
+# the release archive, THIRD-PARTY-LICENSES.md from the release, the same file
+# as in the v0.1.14 source; LICENSE-h2-MIT is vendor/h2/LICENSE of that source).
 MIRASERVE_NOTICES=(
     "LICENSE-APACHE:dfc2e6898debe049189e58e60e4c589b0fda58ea15ffc40f6c8f8ade9e6038e4"
     "LICENSE-MIT:4c46c2b4ad3f7a61862f7c6d1d8538802817fca54be01c3aed562d50ca0eacb2"
     "LICENSE-h2-MIT:b21623012e6c453d944b0342c515b631cfcbf30704c2621b291526b69c10724d"
-    "THIRD-PARTY-LICENSES.md:141732028e54d2d23ce9b6b13dd428b186f902aa6f562d27b71a9dae23c349a1"
+    "THIRD-PARTY-LICENSES.md:3633634fa575dd0744502af287dd36e1bba4e83c30044e0d3ff192f126a39656"
 )
 MIRASERVE_SOURCE_URL="https://github.com/MiraServe/miraserve"
-MIRASERVE_DOWNLOAD_URL="https://miraserve.org/dl/v${MIRASERVE_EXPECTED_VERSION}/"
+MIRASERVE_DOWNLOAD_URL="https://github.com/MiraServe/miraserve/releases/tag/v${MIRASERVE_EXPECTED_VERSION}"
 if [[ -n "$MIRASERVE_BINARY" ]]; then
     ms_dir="$(dirname "$MIRASERVE_BINARY")"
     for entry in "${MIRASERVE_NOTICES[@]}"; do
@@ -252,8 +258,8 @@ MiraServe ${MIRASERVE_EXPECTED_VERSION}, the web server in this folder, is free 
 Apache-2.0 OR MIT (LICENSE-APACHE, LICENSE-MIT). Third-party notices:
 THIRD-PARTY-LICENSES.md and LICENSE-h2-MIT.
 Source: ${MIRASERVE_SOURCE_URL} (MiraServe ${MIRASERVE_EXPECTED_VERSION}); binaries and checksums: ${MIRASERVE_DOWNLOAD_URL}
-This binary is Amira Panel's own build of that release:
-  cargo +1.95.0 build --release --locked --bin miraserve
+This binary is the released one, unchanged: miraserve from
+miraserve-v${MIRASERVE_EXPECTED_VERSION}-x86_64-unknown-linux-gnu.tar.gz, sha256 ${MIRASERVE_EXPECTED_SHA256}.
 MSSRC
     echo "      MiraServe binary added: $(head -1 "$RELEASE_DIR/miraserve/VERSION") sha256 $(cat "$RELEASE_DIR/miraserve/SHA256")"
 fi

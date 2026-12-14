@@ -29,7 +29,26 @@ export interface WebServerInfo {
 	whole_site_privacy_only?: boolean;
 	/** MiraServe 0.1.3 or later: a site's HTTPS redirect can be turned off. */
 	plain_http?: boolean;
+	/**
+	 * MiraServe 0.1.11 or later: IP blocklists and Bot Protection rules are
+	 * enforced as address lists and refusal rules.
+	 */
+	address_lists?: boolean;
+	/** MiraServe could not be asked what it supports: changes are kept and applied when it answers. */
+	probe_failed?: boolean;
+	/** An older MiraServe: the blocklists that are on stay enforced, but cannot be changed. */
+	blocklists_read_only?: boolean;
+	/** Bot Protection rules MiraServe does not enforce, and why. `shadowed_by_allow`: a
+	 * block an earlier server-wide "allow" rule lets through (as on Nginx). */
+	rules_not_enforced?: { rule_id: number; name: string; reason: string; shadowed_by_allow?: boolean }[];
+	/** A switch between the web servers runs (changes are refused meanwhile). */
+	switching?: boolean;
 }
+
+/** Sent on `window` whenever a fresh answer was read: `detail` is it. */
+export const WEB_SERVER_EVENT = 'amira:web-server';
+/** Sent on `window` when a change was refused because a switch runs (423). */
+export const SWITCH_RUNNING_EVENT = 'amira:switch-running';
 
 const NGINX: WebServerInfo = { server: 'nginx', staging: false, unsupported: [], rejected_sites: [], site_warnings: [] };
 
@@ -39,15 +58,27 @@ export const VARIANT_UNAVAILABLE = 'not available with MiraServe yet';
 let cached: WebServerInfo | null = null;
 let pending: Promise<WebServerInfo> | null = null;
 
+/**
+ * Ask the panel without the Nginx fallback: a failed request (the panel
+ * restarting during a switch, 502) throws, so a poller asks again instead
+ * of reading "Nginx, no switch". A fresh answer is cached and announced.
+ */
+export async function fetchWebServer(): Promise<WebServerInfo> {
+	const info = await api.get<WebServerInfo>('/admin/web-server');
+	const result: WebServerInfo = info && info.server === 'miraserve' ? { ...NGINX, ...info } : { ...NGINX, switching: !!info?.switching };
+	cached = result;
+	// Every holder of an older answer (the layout's banner) follows.
+	if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(WEB_SERVER_EVENT, { detail: result }));
+	return result;
+}
+
 export async function getWebServer(force = false): Promise<WebServerInfo> {
 	if (cached && !force) return cached;
 	if (pending && !force) return pending;
 	pending = (async () => {
 		let result: WebServerInfo;
 		try {
-			const info = await api.get<WebServerInfo>('/admin/web-server');
-			result = info && info.server === 'miraserve' ? { ...NGINX, ...info } : NGINX;
-			cached = result;
+			result = await fetchWebServer();
 		} catch {
 			// Not an admin, outside the admin IP allowlist (403), an older
 			// backend, the demo: behave as Nginx for THIS call only — never

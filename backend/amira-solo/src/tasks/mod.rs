@@ -310,6 +310,11 @@ pub async fn spawn_all(
     tokio::spawn(crate::services::mail_limits::run(db.clone()));
     tokio::spawn(crate::services::mail_login_guard::run(db.clone(), config.email.clone()));
 
+    // MiraServe: owed and expiring address-list applies (every minute).
+    if crate::services::webserver::is_miraserve() {
+        tokio::spawn(crate::services::web_guard::run_miraserve_upkeep(db.clone(), config.paths.clone()));
+    }
+
 
 
 

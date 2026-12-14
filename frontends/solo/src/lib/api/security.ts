@@ -160,11 +160,13 @@ export const securityApi = {
 		api.post<IpBlocklist>('/admin/security/blocklists', data),
 	updateBlocklist: (id: number, data: { name: string; source_url: string; update_frequency_hours?: number; is_active?: boolean }) =>
 		api.put<IpBlocklist>(`/admin/security/blocklists/${id}`, data),
+	// `warning`: saved, but the web server does not enforce it yet (MiraServe
+	// applies its address lists again every minute).
 	toggleBlocklist: (id: number, active: boolean) =>
-		api.post<IpBlocklist>(`/admin/security/blocklists/${id}/toggle`, { active }),
-	deleteBlocklist: (id: number) => api.del<void>(`/admin/security/blocklists/${id}`),
+		api.post<IpBlocklist & { warning?: string }>(`/admin/security/blocklists/${id}/toggle`, { active }),
+	deleteBlocklist: (id: number) => api.del<{ deleted: boolean; warning?: string }>(`/admin/security/blocklists/${id}`),
 	refreshBlocklist: (id: number) =>
-		api.post<{ success: boolean; entries_loaded: number; skipped?: number }>(`/admin/security/blocklists/${id}/refresh`, {}),
+		api.post<{ success: boolean; entries_loaded: number; skipped?: number; warning?: string }>(`/admin/security/blocklists/${id}/refresh`, {}),
 	blocklistEntries: (id: number, page = 1, per_page = 50) =>
 		api.get<{ entries: IpBlocklistEntry[]; total: number }>(`/admin/security/blocklists/${id}/entries?page=${page}&per_page=${per_page}`),
 	checkIp: (ip: string) =>
@@ -176,9 +178,9 @@ export const securityApi = {
 		api.post<BotProtectionRule>('/admin/security/bot-protection/rules', data),
 	updateBotRule: (id: number, data: BotRuleRequest) =>
 		api.put<BotProtectionRule>(`/admin/security/bot-protection/rules/${id}`, data),
-	deleteBotRule: (id: number) => api.del<void>(`/admin/security/bot-protection/rules/${id}`),
+	deleteBotRule: (id: number) => api.del<{ deleted: boolean; warning?: string }>(`/admin/security/bot-protection/rules/${id}`),
 	toggleBotRule: (id: number, active: boolean) =>
-		api.post<{ id: number; is_active: boolean }>(`/admin/security/bot-protection/rules/${id}/toggle`, { active }),
+		api.post<{ id: number; is_active: boolean; warning?: string }>(`/admin/security/bot-protection/rules/${id}/toggle`, { active }),
 	applyBotRules: () => api.post<{ success: boolean }>('/admin/security/bot-protection/apply', {}),
 
 	// WAF

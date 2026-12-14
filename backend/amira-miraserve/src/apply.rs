@@ -179,6 +179,19 @@ const NO_SITES_WARNING: &str = "W015";
 /// block at all, and the server block checked alone ignores it.
 pub const PER_SITE_WARNINGS: &[&str] = &["W033"];
 
+/// An issue about an address list: an E312–E321/W036 code, or a key path
+/// inside a `deny-list` entry. Never blamed on a site.
+#[must_use]
+pub fn is_list_issue(issue: &Issue) -> bool {
+    check::is_deny_list_code(&issue.code) || issue.path.as_deref().is_some_and(|p| p.contains("deny_list") || p.contains("deny-list"))
+}
+
+/// The configuration names address lists (a site's `deny-list` or the
+/// server's `deny-list-exempt`).
+fn names_lists(server: &ServerModel, sites: &[SiteModel]) -> bool {
+    server.deny_list_exempt.is_some() || sites.iter().any(|s| !s.deny_lists.is_empty())
+}
+
 fn is_per_site_warning(issue: &Issue) -> bool {
     PER_SITE_WARNINGS.contains(&issue.code.as_str())
 }
@@ -622,6 +635,10 @@ impl Applier {
         }
         let report = self.check_text(&format!("{server_text}\n{block}"))?;
         let issues = self.blocking(&report);
+        // An address list problem is not this site's: the whole is refused.
+        if issues.iter().any(is_list_issue) {
+            return Err(ApplyError::Whole { issues: issues.into_iter().filter(is_list_issue).collect() });
+        }
         if issues.is_empty() {
             Ok(Ok(()))
         } else {
@@ -666,6 +683,12 @@ impl Applier {
                     }
                 }
                 return Ok(Validated { text: rendered.text, rejected, sites_written: rendered.spans.len(), warnings });
+            }
+            // An address list MiraServe refuses is never a site's fault:
+            // the whole apply is refused (the running configuration and its
+            // lists stay), never a site left out for it.
+            if issues.iter().any(is_list_issue) {
+                return Err(ApplyError::Whole { issues: issues.into_iter().filter(is_list_issue).collect() });
             }
             if round == 2 {
                 return Err(ApplyError::Whole { issues });
@@ -938,7 +961,10 @@ impl Applier {
         }
         // A `restart required:` refusal is not about a site: no hunt (it
         // would restart again and again); the one restart was tried.
-        let isolated = if message.starts_with(RESTART_REQUIRED) { None } else { self.isolate(server, &kept, panel) };
+        // Nor when the configuration names address lists, or the refusal is
+        // about one: a list problem is no site's, and leaving sites out
+        // would only take their lists away with them.
+        let isolated = if message.starts_with(RESTART_REQUIRED) || names_lists(server, &kept) || check::deny_list_code_in(&message).is_some() { None } else { self.isolate(server, &kept, panel) };
         if let Some((good, bad, action)) = isolated {
             rejected.extend(bad);
             let warnings = warnings.into_iter().filter(|w| good.iter().any(|g| g.id == w.id)).collect();

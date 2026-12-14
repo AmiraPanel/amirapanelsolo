@@ -294,7 +294,21 @@ async fn check_and_renew(
 
     let addrs = acme_dns_check::ServerAddrs::discover(dns).await;
 
+    // MiraServe could not be asked what it supports: no configuration is
+    // written meanwhile, so a new certificate could not be loaded — no new
+    // order (pending deployments below are still tried).
+    let hold_orders = crate::services::webserver::refuse_while_probe_failed().is_err();
+    // The certificates that wait for MiraServe's answer (an alert names them).
+    let mut held: Vec<String> = Vec::new();
+    if hold_orders && !expiring.is_empty() {
+        tracing::warn!(count = expiring.len(), "MiraServe could not be asked what it supports: certificate renewals wait until it answers");
+        held.extend(expiring.iter().map(|(d, _)| d.domain.clone()));
+    }
+
     for (domain_row, cert_id) in &expiring {
+        if hold_orders {
+            break;
+        }
         if replaces_imported_cert(domain_row.ssl_issuer.as_deref()) {
             // Only once the domain points here: an order that cannot validate
             // counts against Let's Encrypt's failed-validation limit, and the
@@ -364,6 +378,7 @@ async fn check_and_renew(
     // Reload the web server for every pair written or found pending; record
     // them only after it took them.
     let mut reload_error = None;
+    let mut not_loaded: Vec<String> = Vec::new();
     if !deploys.is_empty() {
         tracing::info!(count = deploys.len(), "Reloading Nginx after certificate renewals");
         match crate::services::nginx::reload_nginx_with_outcome().await {
@@ -374,6 +389,7 @@ async fn check_and_renew(
                     // Otherwise the old one may still be live: kept pending.
                     if !outcome.loaded(&deploy.file.cert_path) {
                         tracing::error!(domain = %deploy.row.domain, activated = outcome.activated, "The web server did not load the renewed certificate yet; it is deployed again next cycle");
+                        not_loaded.push(deploy.row.domain.clone());
                         continue;
                     }
                     match record_certificate(db, deploy).await {
@@ -401,10 +417,12 @@ async fn check_and_renew(
                 // Nothing is recorded and every marker stays: the next cycle
                 // reloads again.
                 tracing::error!(error = %e, "Reloading the web server after certificate renewals failed");
+                not_loaded.extend(deploys.iter().map(|d| d.row.domain.clone()));
                 reload_error = Some(e);
             }
         }
     }
+
     if db_errors > 0 {
         tracing::warn!(db_errors, "Some certificate records could not be written this cycle");
     }
@@ -412,21 +430,38 @@ async fn check_and_renew(
     // The panel hostname certificate is provisioned by the setup wizard and
     // is not associated with a row in `domains`. Its helper performs and
     // verifies its own Nginx reconciliation/reload before recording success.
-    let (panel_renewed, panel_loaded) = match renew_panel_certificate_if_needed(db, ssl_config, &addrs, ari).await {
+    let (panel_renewed, panel_loaded) = match renew_panel_certificate_if_needed(db, ssl_config, &addrs, ari, hold_orders).await {
         Ok(renewed) => (renewed, true),
         Err(e) => {
             tracing::error!(error = %e, "Failed to renew panel hostname certificate");
+            let text = e.to_string();
+            if let Some(name) = held_name(&text) {
+                held.push(name.to_owned());
+            } else if text.contains("did not load the panel certificate") || text.contains("failed to reload Nginx for panel TLS") {
+                not_loaded.push("the panel's own certificate".to_owned());
+            }
             (false, false)
         }
     };
-
-    let mail_renewed = match renew_mail_certificate_if_needed(db, ssl_config, &addrs, ari).await {
+    let mail_renewed = match renew_mail_certificate_if_needed(db, ssl_config, &addrs, ari, hold_orders).await {
         Ok(renewed) => renewed,
         Err(e) => {
             tracing::error!(error = %e, "Failed to renew mail certificate");
+            if let Some(name) = held_name(&e.to_string()) {
+                held.push(name.to_owned());
+            }
             false
         }
     };
+    // Waiting while MiraServe could not be asked what it supports, or
+    // renewed and not in use yet: said once a day each, so no certificate
+    // expires unnoticed.
+    if !held.is_empty() {
+        held_alert(db, &held).await;
+    }
+    if !not_loaded.is_empty() {
+        deploy_alert(db, &not_loaded).await;
+    }
 
     // Point Dovecot/Postfix at the best trusted certificate (mail.<apex>, else
     // the panel host name) and reload them after a renewal. The first cycle
@@ -549,16 +584,59 @@ async fn panel_hostname(db: &PgPool) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// The name a held renewal's error stands for in the daily alert
+/// ([`held_alert`]), `None` for any other error. Pure.
+fn held_name(error: &str) -> Option<&'static str> {
+    if error.starts_with(PANEL_HELD) {
+        Some("the panel's own certificate")
+    } else if error.starts_with(MAIL_HELD) {
+        Some("the mail certificate")
+    } else {
+        None
+    }
+}
+
+/// What a due mail certificate gets ([`mail_step`]).
+#[derive(Debug, PartialEq, Eq)]
+enum MailStep {
+    /// Nothing ordered and nothing reported.
+    Skip,
+    /// Held for MiraServe's answer: named in the daily alert.
+    Held,
+    Order,
+}
+
+/// A due mail certificate: `issued` (one exists), `hold` (MiraServe could not
+/// be asked what it supports), `dns_ok` (`mail.<apex>` points here; `None`
+/// when it was not checked). One that was never issued is ordered only once
+/// its name points here, so it is held — and named — only then; an existing
+/// one is always held while MiraServe gives no answer.
+fn mail_step(issued: bool, hold: bool, dns_ok: Option<bool>) -> MailStep {
+    if !issued && dns_ok != Some(true) {
+        return MailStep::Skip;
+    }
+    if hold {
+        return MailStep::Held;
+    }
+    if dns_ok == Some(true) { MailStep::Order } else { MailStep::Skip }
+}
+
+/// What a mail certificate renewal held for MiraServe's answer says (the
+/// start of its error).
+const MAIL_HELD: &str = "the mail certificate is due but waits";
+
 /// Renew the `mail.<apex>` certificate used by Dovecot/Postfix and redeploy it.
 ///
 /// Mirrors the panel-certificate policy: a certificate that was never
 /// provisioned (mail DNS absent at setup time) is retried here once per cycle,
-/// but failures are logged and never break the renewal loop.
+/// but failures are logged and never break the renewal loop. While MiraServe
+/// could not be asked what it supports, no order is placed (`hold_orders`).
 async fn renew_mail_certificate_if_needed(
     db: &PgPool,
     ssl_config: &SslConfig,
     addrs: &acme_dns_check::ServerAddrs,
     ari: &mut AriState,
+    hold_orders: bool,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let Some(hostname) =
         sqlx::query_scalar::<_, String>("SELECT value FROM panel_settings WHERE key = 'hostname'")
@@ -585,7 +663,7 @@ async fn renew_mail_certificate_if_needed(
     } else {
         tokio::fs::read_to_string(&cert_path).await
     };
-    let (needs_issue, cert_id) = match read {
+    let (needs_issue, cert_id, issued) = match read {
         Ok(cert_pem) => {
             let (valid_from, valid_until) = letsencrypt::parse_cert_dates(&cert_pem)
                 .map_err(|e| format!("failed to parse mail certificate {cert_path}: {e}"))?;
@@ -604,20 +682,34 @@ async fn renew_mail_certificate_if_needed(
                 check_interval(ssl_config),
                 now,
             );
-            (due, cert_id)
+            (due, cert_id, true)
         }
         // Never provisioned (e.g. mail DNS wasn't ready at setup), or the
         // last issuance did not finish — try now.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (true, None, false),
         Err(e) => return Err(format!("failed to read mail certificate {cert_path}: {e}").into()),
     };
     if !needs_issue {
         return Ok(false);
     }
-    let mail_check = acme_dns_check::check(&mail_domain, addrs).await;
-    if !mail_check.can_validate() {
-        tracing::debug!(%mail_domain, ?mail_check, "Mail hostname does not point here yet; not ordering a certificate");
-        return Ok(false);
+    // The DNS check is skipped only for a certificate that is held anyway.
+    let dns_ok = if issued && hold_orders {
+        None
+    } else {
+        let mail_check = acme_dns_check::check(&mail_domain, addrs).await;
+        if !mail_check.can_validate() {
+            tracing::debug!(%mail_domain, ?mail_check, "Mail hostname does not point here yet; not ordering a certificate");
+        }
+        Some(mail_check.can_validate())
+    };
+    match mail_step(issued, hold_orders, dns_ok) {
+        MailStep::Skip => return Ok(false),
+        // MiraServe could not be asked what it supports: no order (it could
+        // not be loaded), named in the daily alert.
+        MailStep::Held => {
+            return Err(format!("{MAIL_HELD}: MiraServe could not be asked what it supports").into());
+        }
+        MailStep::Order => {}
     }
 
     tracing::info!(%mail_domain, "Issuing/renewing mail certificate");
@@ -640,6 +732,10 @@ fn webmail_missing_from(cert_pem: &str, webmail_domain: &str) -> bool {
     }
 }
 
+/// What a panel certificate renewal held for MiraServe's answer says (the
+/// start of its error).
+const PANEL_HELD: &str = "the panel certificate is due but waits";
+
 /// Renew the setup-wizard certificate used by the panel and webmail vhosts.
 ///
 /// Returns `true` only when a new certificate was issued. A missing
@@ -650,6 +746,7 @@ async fn renew_panel_certificate_if_needed(
     ssl_config: &SslConfig,
     addrs: &acme_dns_check::ServerAddrs,
     ari: &mut AriState,
+    hold_orders: bool,
 ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let Some(hostname) =
         sqlx::query_scalar::<_, String>("SELECT value FROM panel_settings WHERE key = 'hostname'")
@@ -746,6 +843,13 @@ async fn renew_panel_certificate_if_needed(
         return Ok(false);
     }
 
+    // MiraServe could not be asked what it supports: no configuration is
+    // written meanwhile, so a new certificate could not be loaded — no order.
+    // (Renewed already and only waiting to be loaded: no order, the reload
+    // below is tried and a failure is "not in use yet", not "waiting".)
+    if hold_orders && needs_renewal {
+        return Err(format!("{PANEL_HELD}: MiraServe could not be asked what it supports").into());
+    }
     let (result_cert_path, result_key_path, result_valid_until, issued) = if needs_renewal {
         let host_check = acme_dns_check::check(&hostname, addrs).await;
         if !host_check.can_validate() {
@@ -1155,9 +1259,75 @@ impl AriState {
     }
 }
 
+/// One alert a day while renewals wait because MiraServe could not be asked
+/// what it supports (no order is placed meanwhile).
+async fn held_alert(db: &PgPool, names: &[String]) {
+    let recent: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM alerts WHERE alert_type = 'ssl_held' AND created_at > NOW() - INTERVAL '1 day')")
+        .fetch_one(db)
+        .await
+        .unwrap_or(false);
+    if recent {
+        return;
+    }
+    let msg = format!(
+        "Certificate renewals are waiting: MiraServe could not be asked what it supports, so no new certificate is ordered until it answers ({}). See Server → Web Server; renewals start again by themselves.",
+        names.join(", ")
+    );
+    let _ = sqlx::query("INSERT INTO alerts (alert_type, severity, message, metadata) VALUES ('ssl_held', 'warning', $1, $2)")
+        .bind(&msg)
+        .bind(serde_json::json!({ "names": names }))
+        .execute(db)
+        .await;
+}
+
+/// One alert a day while renewed certificates wait for the web server to
+/// load them (they are deployed again every cycle).
+async fn deploy_alert(db: &PgPool, domains: &[String]) {
+    let recent: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM alerts WHERE alert_type = 'ssl_deploy' AND created_at > NOW() - INTERVAL '1 day')")
+        .fetch_one(db)
+        .await
+        .unwrap_or(false);
+    if recent {
+        return;
+    }
+    let msg = format!(
+        "Renewed certificates are not in use yet: the web server has not loaded them ({}). They are deployed again every cycle; check the web server (Server → Web Server) before the old certificates expire.",
+        domains.join(", ")
+    );
+    let _ = sqlx::query("INSERT INTO alerts (alert_type, severity, message, metadata) VALUES ('ssl_deploy', 'warning', $1, $2)")
+        .bind(&msg)
+        .bind(serde_json::json!({ "domains": domains }))
+        .execute(db)
+        .await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A held mail (or panel) renewal is named in the daily alert; any other
+    /// error is not "waiting".
+    #[test]
+    fn a_mail_certificate_never_issued_is_held_only_once_its_name_points_here() {
+        // Never issued, no `mail.<apex>` record: nothing, held or not.
+        assert_eq!(mail_step(false, true, Some(false)), MailStep::Skip);
+        assert_eq!(mail_step(false, false, Some(false)), MailStep::Skip);
+        // Never issued, the name points here: held while MiraServe gives no answer.
+        assert_eq!(mail_step(false, true, Some(true)), MailStep::Held);
+        assert_eq!(mail_step(false, false, Some(true)), MailStep::Order);
+        // An existing certificate is held whatever DNS says (not even asked).
+        assert_eq!(mail_step(true, true, None), MailStep::Held);
+        assert_eq!(mail_step(true, true, Some(false)), MailStep::Held);
+        assert_eq!(mail_step(true, false, Some(true)), MailStep::Order);
+        assert_eq!(mail_step(true, false, Some(false)), MailStep::Skip);
+    }
+
+    #[test]
+    fn held_renewals_are_named_in_the_alert() {
+        assert_eq!(super::held_name(&format!("{}: MiraServe could not be asked what it supports", super::MAIL_HELD)), Some("the mail certificate"));
+        assert_eq!(super::held_name(&format!("{}: MiraServe could not be asked what it supports", super::PANEL_HELD)), Some("the panel's own certificate"));
+        assert_eq!(super::held_name("mail ACME issuance failed: timed out"), None);
+    }
 
     #[test]
     fn imported_certificates_are_replaced_not_renewed() {

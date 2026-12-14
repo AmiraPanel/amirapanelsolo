@@ -9,17 +9,16 @@
 //! ```
 //!
 //! amira-solo listens on loopback (`[server] host = "127.0.0.1"`, written by
-//! installer/solo/lib/setup.sh), so its TCP peer is nginx. Every nginx
-//! location that proxies to the panel (installer/solo/lib/nginx.sh,
-//! installer/solo/lib/db_client.sh, services::terminal) sets
-//! - `X-Real-IP $remote_addr` — nginx's view of the client, OVERWRITING
-//!   whatever the client sent (a `proxy_set_header` replaces the client's
-//!   header of the same name);
-//! - `X-Forwarded-For $proxy_add_x_forwarded_for` — the client's own list
-//!   with nginx's view APPENDED as the last hop;
-//!
-//! and passes the client's own `CF-Connecting-IP` through untouched, so that
-//! header may not be believed without knowing who sent it.
+//! installer/solo/lib/setup.sh), so its TCP peer is the web server (Nginx or
+//! MiraServe). Every Nginx location that proxies to the panel
+//! (installer/solo/lib/nginx.sh, installer/solo/lib/db_client.sh,
+//! installer/solo/lib/webmail.sh, services::terminal) sets
+//! `X-Forwarded-For $proxy_add_x_forwarded_for` — the client's own list with
+//! Nginx's view APPENDED as the last hop — and MiraServe's proxy appends its
+//! peer the same way. Both pass the client's own `CF-Connecting-IP` through
+//! untouched, so that header may not be believed without knowing who sent
+//! it. `X-Real-IP` is never read: one rule for both web servers, whatever
+//! each does with a client's own.
 //!
 //! nginx's view of the client is the TCP peer, unless the peer is a trusted
 //! proxy (`set_real_ip_from` + `real_ip_header CF-Connecting-IP` in
@@ -29,9 +28,8 @@
 //!
 //! # The rule ([`decide`])
 //!
-//! The *effective peer* is, when the TCP peer is loopback (nginx), the
-//! `X-Real-IP` header (exactly one header holding exactly one address), else
-//! the last `X-Forwarded-For` hop, else the TCP peer; for any other TCP peer
+//! The *effective peer* is, when the TCP peer is loopback (the web server),
+//! the last `X-Forwarded-For` hop (one valid address), else the TCP peer; for any other TCP peer
 //! it is the TCP peer itself. `CF-Connecting-IP` replaces it only when the
 //! effective peer is a Cloudflare address, or loopback while a tunnel is set
 //! up (cloudflared connects from 127.0.0.1) — and only when the header is one
@@ -190,9 +188,11 @@ pub fn canonical(ip: IpAddr) -> IpAddr {
 #[must_use]
 pub fn parse_ip(value: &str) -> Option<IpAddr> {
     let v = value.trim();
+    // Brackets only around an IPv6 address (`[2001:db8::1]`).
     let v = v
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
+        .filter(|r| r.contains(':'))
         .unwrap_or(v);
     if v.is_empty() || v.len() > 45 {
         return None;
@@ -301,33 +301,33 @@ pub fn decide(peer: IpAddr, cf_connecting_ip: Option<&str>, trust: &Trust) -> Ip
     peer
 }
 
-/// nginx's `X-Real-IP` (`$remote_addr`): exactly one header holding exactly
-/// one valid address. nginx replaces a client's own `X-Real-IP`, so two of
-/// them (or garbage) mean the request did not come through a panel location
-/// that sets it — fall back to `X-Forwarded-For`.
-#[must_use]
-pub fn real_ip_header(headers: &HeaderMap) -> Option<IpAddr> {
-    let mut all = headers.get_all("x-real-ip").iter();
-    let first = all.next()?;
-    if all.next().is_some() {
-        return None;
-    }
-    parse_ip(first.to_str().ok()?)
-}
-
-/// The last `X-Forwarded-For` hop (the one nginx appended), when it is one
-/// valid address. Several `X-Forwarded-For` headers count as one list.
+/// The last `X-Forwarded-For` hop (the one the web server appended), when it
+/// is one valid address. Several `X-Forwarded-For` lines count as one list
+/// (its last element is the last line's). Only that element is decoded:
+/// what a client put before it (any byte a header may carry) never makes it
+/// unreadable. An element longer than any address is none.
 #[must_use]
 pub fn last_forwarded_hop(headers: &HeaderMap) -> Option<IpAddr> {
     let last_header = headers.get_all("x-forwarded-for").iter().last()?;
-    let value = last_header.to_str().ok()?;
-    parse_ip(value.rsplit(',').next()?)
+    let hop = last_header.as_bytes().rsplit(|&b| b == b',').next()?;
+    if hop.len() > MAX_HOP_BYTES {
+        return None;
+    }
+    parse_ip(std::str::from_utf8(hop).ok()?)
 }
 
-/// What nginx says the peer was: [`real_ip_header`], else [`last_forwarded_hop`].
+/// Longer than any address with surrounding white space: not one.
+const MAX_HOP_BYTES: usize = 64;
+
+/// What the panel's own web server says the peer was: the LAST
+/// `X-Forwarded-For` hop — the one it appended after its trusted proxies,
+/// on Nginx (`$proxy_add_x_forwarded_for`, every panel location) and on
+/// MiraServe alike. `X-Real-IP` is never read: whether a web server
+/// replaces a client's own is its business, and one rule must hold for
+/// both (as in Amira Pro).
 #[must_use]
 pub fn proxy_view(headers: &HeaderMap) -> Option<IpAddr> {
-    real_ip_header(headers).or_else(|| last_forwarded_hop(headers))
+    last_forwarded_hop(headers)
 }
 
 /// One `CF-Connecting-IP` header; several (or a non-ASCII value) count as none.
@@ -341,11 +341,20 @@ fn cf_header(headers: &HeaderMap) -> Option<&str> {
 }
 
 /// The client address of a request that reached amira-solo from `tcp_peer`.
+/// From loopback: the hop the web server appended; with no `X-Forwarded-For`
+/// at all (a command on the server, a check of the installer) the loopback
+/// peer itself. A loopback request whose `X-Forwarded-For` holds no valid
+/// last hop has NO known address (`None`): it never counts as loopback (the
+/// admin allowlist refuses it) and never supplies `CF-Connecting-IP`.
 #[must_use]
 pub fn client_addr(headers: &HeaderMap, tcp_peer: Option<IpAddr>, trust: &Trust) -> Option<IpAddr> {
     let tcp_peer = tcp_peer.map(canonical);
     let effective = match tcp_peer {
-        Some(p) if p.is_loopback() => proxy_view(headers).unwrap_or(p),
+        Some(p) if p.is_loopback() => match proxy_view(headers) {
+            Some(v) => v,
+            None if headers.contains_key("x-forwarded-for") => return None,
+            None => p,
+        },
         Some(p) => p,
         None => proxy_view(headers)?,
     };
@@ -697,15 +706,50 @@ mod tests {
     }
 
     #[test]
-    fn x_real_ip_wins_over_a_forged_forwarded_for() {
-        // The client's own X-Forwarded-For claims a Cloudflare address as its
-        // last hop; nginx's X-Real-IP says otherwise and is what counts.
+    fn a_forged_forwarded_for_counts_only_by_the_hop_the_server_appended() {
+        // The client's own X-Forwarded-For claims a Cloudflare address; the
+        // web server appended the client's real address after it.
         let h = headers(&[
-            ("x-real-ip", ATTACKER),
-            ("x-forwarded-for", CF4),
+            ("x-forwarded-for", &format!("{CF4}, {ATTACKER}")),
             ("cf-connecting-ip", VISITOR),
         ]);
         assert_eq!(client_addr(&h, lo(), &trust(false)), Some(ip(ATTACKER)));
+        assert_eq!(client_addr(&h, lo(), &trust(true)), Some(ip(ATTACKER)));
+    }
+
+    #[test]
+    fn a_client_x_real_ip_is_never_read() {
+        // Whatever a web server does with a client's own X-Real-IP (Nginx
+        // replaces it; another might pass it through): the panel reads only
+        // the hop the server appended. With and without Cloudflare trust and
+        // a tunnel, a forged X-Real-IP (also loopback or a Cloudflare
+        // address, with a forged CF-Connecting-IP) changes nothing.
+        for forged in [ATTACKER, "127.0.0.1", CF4] {
+            for t in [trust(false), trust(true)] {
+                let h = headers(&[("x-real-ip", forged), ("cf-connecting-ip", "198.51.100.66"), ("x-forwarded-for", VISITOR)]);
+                assert_eq!(client_addr(&h, lo(), &t), Some(ip(VISITOR)), "{forged}");
+            }
+            // No hop appended (a request straight to the panel's loopback
+            // port): the peer — and while a tunnel is set up that peer is
+            // taken for cloudflared, whose header counts (as before; a
+            // process on the server itself can always pose as cloudflared).
+            let h = headers(&[("x-real-ip", forged), ("cf-connecting-ip", "198.51.100.66")]);
+            assert_eq!(client_addr(&h, lo(), &trust(false)), Some(ip("127.0.0.1")), "{forged}");
+            assert_eq!(client_addr(&h, lo(), &trust(true)), Some(ip("198.51.100.66")), "{forged}");
+        }
+    }
+
+    #[test]
+    fn miraserve_and_the_tunnel() {
+        // cloudflared (127.0.0.1) → MiraServe, which appends its peer: the
+        // visitor is Cloudflare's header — only while a tunnel is set up.
+        let h = headers(&[("cf-connecting-ip", VISITOR), ("x-forwarded-for", "127.0.0.1")]);
+        assert_eq!(client_addr(&h, lo(), &trust(true)), Some(ip(VISITOR)));
+        assert_eq!(client_addr(&h, lo(), &trust(false)), Some(ip("127.0.0.1")));
+        // A visitor straight from the internet with forged headers: the hop
+        // MiraServe appended is its own address.
+        let h = headers(&[("cf-connecting-ip", VISITOR), ("x-real-ip", "127.0.0.1"), ("x-forwarded-for", &format!("127.0.0.1, {ATTACKER}"))]);
+        assert_eq!(client_addr(&h, lo(), &trust(true)), Some(ip(ATTACKER)));
     }
 
     #[test]
@@ -757,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_x_real_ip_falls_back_to_the_last_forwarded_hop() {
+    fn any_x_real_ip_is_ignored_for_the_last_forwarded_hop() {
         for bad in [
             "garbage",
             "203.0.113.50, 198.51.100.1",
@@ -782,18 +826,22 @@ mod tests {
         assert_eq!(
             client_addr(&h, lo(), &trust(false)),
             Some(ip(CF4)),
-            "two X-Real-IP headers count as none"
+            "X-Real-IP is not read"
         );
     }
 
     #[test]
-    fn malformed_headers_fall_back_to_the_tcp_peer() {
+    fn a_forwarded_header_without_a_valid_last_hop_has_no_address() {
+        // Never loopback (the admin allowlist lets loopback in), never the
+        // client's CF-Connecting-IP — also with a tunnel.
         let h = headers(&[
             ("x-real-ip", "nope"),
             ("x-forwarded-for", "6.6.6.6,garbage"),
             ("cf-connecting-ip", VISITOR),
         ]);
-        assert_eq!(client_addr(&h, lo(), &trust(false)), Some(ip("127.0.0.1")));
+        assert_eq!(client_addr(&h, lo(), &trust(false)), None);
+        assert_eq!(client_addr(&h, lo(), &trust(true)), None);
+        assert_eq!(client_ip(&h, Some("127.0.0.1:5000".parse().unwrap())), "unknown");
         let h = headers(&[
             ("x-forwarded-for", "6.6.6.6"),
             ("x-forwarded-for", &format!("1.1.1.1, {ATTACKER}")),
@@ -805,12 +853,77 @@ mod tests {
         );
     }
 
+    /// Raw header bytes as a web server forwards them (any byte a header
+    /// value may hold: obs-text too).
+    fn raw(pairs: &[(&str, &[u8])]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(), axum::http::HeaderValue::from_bytes(v).unwrap());
+        }
+        h
+    }
+
+    /// Every way a client can try to make the list unreadable or lie, on
+    /// both web servers' shapes: Nginx forwards the client's list with its
+    /// own hop appended (one line); MiraServe replaces the list for an
+    /// untrusted peer and, for a trusted one, appends its peer to the
+    /// client's (non-ASCII parts become `unknown`).
+    #[test]
+    fn the_last_hop_is_read_from_the_bytes_and_fails_closed() {
+        let a = ATTACKER.as_bytes();
+        let with_hop = |client: &[u8]| -> Vec<u8> { [client, b", ", a].concat() };
+        // Read: whatever the client put before the hop the server appended.
+        let long_list = vec![b'7'; 10_000];
+        let clients: [&[u8]; 8] = [b"\x80", b"\xc3\xa9", b"\xff\xfe, 1.2.3.4", b"unknown", b"", b"[2001:db8::1]:443", b"fe80::1%eth0", &long_list];
+        for client in clients {
+            let h = raw(&[("x-forwarded-for", &with_hop(client))]);
+            assert_eq!(client_addr(&h, lo(), &trust(true)), Some(ip(ATTACKER)), "{:?}", String::from_utf8_lossy(&client[..client.len().min(20)]));
+        }
+        // Read: white space around it, IPv6 plain or in brackets, MiraServe's
+        // untrusted (replaced) and trusted (appended, `unknown`) shapes.
+        let readable: [(&[u8], &str); 5] = [(b" 203.0.113.50 \t", "203.0.113.50"), (b"2001:db8::1", "2001:db8::1"), (b"x, [2001:db8::1]", "2001:db8::1"), (b"203.0.113.50", "203.0.113.50"), (b"unknown, 203.0.113.50", "203.0.113.50")];
+        for (v, want) in readable {
+            assert_eq!(client_addr(&raw(&[("x-forwarded-for", v)]), lo(), &trust(false)), Some(ip(want)), "{:?}", String::from_utf8_lossy(v));
+        }
+        // No address (fail closed): the last element is not one.
+        let long_last: Vec<u8> = [&b"1.2.3.4, "[..], &[b'1'; 70][..]].concat();
+        let fail_closed: [&[u8]; 9] = [b"203.0.113.50, ", b"203.0.113.50,", b"1.2.3.4, \x80", b"1.2.3.4, unknown", b"1.2.3.4, [2001:db8::1]:443", b"1.2.3.4, fe80::1%eth0", b"1.2.3.4, 203.0.113.50:80", b" ", &long_last];
+        for v in fail_closed {
+            let h = raw(&[("x-forwarded-for", v), ("cf-connecting-ip", VISITOR.as_bytes())]);
+            assert_eq!(client_addr(&h, lo(), &trust(true)), None, "{:?}", String::from_utf8_lossy(v));
+        }
+        // Several lines (names in any case are one header): the last line's
+        // last element; a bad last line is no address.
+        let h = raw(&[("X-Forwarded-For", b"1.1.1.1"), ("x-forwarded-for", b"\x80, 203.0.113.50")]);
+        assert_eq!(client_addr(&h, lo(), &trust(false)), Some(ip("203.0.113.50")));
+        let h = raw(&[("x-forwarded-for", b"203.0.113.50"), ("X-FORWARDED-FOR", b"garbage")]);
+        assert_eq!(client_addr(&h, lo(), &trust(false)), None);
+        // A value cannot carry a NUL, a line break (obs-fold) or DEL: the
+        // HTTP layer refuses them before the panel sees the request.
+        let refused: [&[u8]; 4] = [b"1.2.3.4\0", b"1.2.3.4\r\n 5.6.7.8", b"1.2.3.4\n", b"\x7f"];
+        for bad in refused {
+            assert!(axum::http::HeaderValue::from_bytes(bad).is_err(), "{bad:?}");
+        }
+        // No forwarded header at all (a command on the server): loopback.
+        assert_eq!(client_addr(&HeaderMap::new(), lo(), &trust(true)), Some(ip("127.0.0.1")));
+        // A direct peer never reads the headers.
+        let h = raw(&[("x-forwarded-for", b"\x80")]);
+        assert_eq!(client_addr(&h, Some(ip(VISITOR)), &trust(true)), Some(ip(VISITOR)));
+    }
+
+    #[test]
+    fn brackets_only_around_an_ipv6_address() {
+        assert_eq!(parse_ip("[2001:db8::1]"), Some(ip("2001:db8::1")));
+        assert_eq!(parse_ip("[203.0.113.50]"), None);
+        assert_eq!(parse_ip("[]"), None);
+    }
+
     #[test]
     fn duplicate_cf_headers_count_as_none() {
         let h = headers(&[
             ("cf-connecting-ip", VISITOR),
             ("cf-connecting-ip", ATTACKER),
-            ("x-real-ip", CF4),
+            ("x-forwarded-for", CF4),
         ]);
         assert_eq!(client_addr(&h, lo(), &trust(false)), Some(ip(CF4)));
     }

@@ -140,6 +140,12 @@ pub fn resolver_tree(link: Option<&Path>) -> Option<&'static str> {
 
 pub fn init(config: &Config) {
     let _ = RUNTIME.set(Runtime::from_config(config));
+    // Before any task: what the binary takes, and what it runs now (for the
+    // panel's own checks of the sites).
+    if let Some(rt) = RUNTIME.get() {
+        run_probe(Path::new(&rt.cfg.binary));
+        note_live_config(&rt.cfg.config_path);
+    }
 }
 
 /// MiraServe's records folder, known on an Nginx server too: a domain
@@ -397,14 +403,82 @@ pub struct StoredProtected {
     pub realm: String,
 }
 
-/// What the installed MiraServe takes, probed once (`miraserve check` on
-/// tiny files).
-/// Only a probe that could be MADE is kept; a failed one is asked again.
-static PROBED: std::sync::Mutex<Option<amira_miraserve::features::Features>> = std::sync::Mutex::new(None);
-/// The last probe failed: what is stored may not be representable.
-static PROBE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// The installed binary is MiraServe 0.1.0 or later (asked with the probe).
-static RELEASE_0_1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the installed MiraServe takes (`miraserve check` on tiny files),
+/// and whether the last attempt failed — ONE value. The lock is held only
+/// to read or write it, never while the binary runs: readers get the last
+/// known state at once. One probe at a time ([`PROBING`]); a failure is
+/// recorded only while nothing was learnt (a late failure never hides an
+/// answer already cached). The first probe runs at [`init`] (before any
+/// task); a failed one is asked again in the background at most every
+/// [`REPROBE_AFTER`], and by the minute task ([`activate_pending`]).
+#[derive(Debug, Clone, Copy)]
+struct ProbeState {
+    features: Option<amira_miraserve::features::Features>,
+    /// A probe was made (answered or failed).
+    attempted: bool,
+    /// The installed binary is MiraServe 0.1.0 or later (asked with the probe).
+    release_0_1: bool,
+    /// When the last failed attempt was made.
+    failed_at: Option<std::time::Instant>,
+}
+
+static PROBE: std::sync::Mutex<ProbeState> = std::sync::Mutex::new(ProbeState { features: None, attempted: false, release_0_1: false, failed_at: None });
+
+/// A probe is running (single flight).
+static PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A failed probe is not made again before this (callers in between see
+/// the failure; nothing is written from defaults meanwhile).
+const REPROBE_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Ask the binary now (blocking: every run of it is bounded,
+/// `amira_miraserve::features::RUN_TIMEOUT`) unless a probe is running
+/// already, and record the answer. Never called with [`PROBE`] held.
+fn run_probe(binary: &Path) {
+    if PROBING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let result = amira_miraserve::features::try_probe_with_version(binary);
+    {
+        let mut p = PROBE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        p.attempted = true;
+        match result {
+            Ok((f, version)) => {
+                p.release_0_1 = amira_miraserve::features::is_release_0_1(version);
+                tracing::info!(headers = f.headers, file_tests = f.file_tests, access = f.access, basic_auth = f.basic_auth, owner_dir = f.owner_dir, deny_list = f.deny_list, ?version, "MiraServe features (probe)");
+                p.features = Some(f);
+                p.failed_at = None;
+            }
+            Err(why) if p.features.is_none() => {
+                tracing::error!("MiraServe features could not be probed: {why}");
+                p.failed_at = Some(std::time::Instant::now());
+            }
+            Err(why) => tracing::warn!("a MiraServe probe failed but an earlier one answered: {why}"),
+        }
+    }
+    PROBING.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// The probe state. Never probed yet (a command run without [`init`]): the
+/// first probe is made now. Nothing known and a failed attempt old enough:
+/// asked again in the background, and the last state is returned at once.
+fn probe_state(binary: &Path) -> ProbeState {
+    let seen = probe_seen();
+    if !seen.attempted {
+        run_probe(binary);
+        return probe_seen();
+    }
+    if seen.features.is_none() && seen.failed_at.is_none_or(|t| t.elapsed() >= REPROBE_AFTER) && !PROBING.load(std::sync::atomic::Ordering::Acquire) {
+        let binary = binary.to_path_buf();
+        std::thread::spawn(move || run_probe(&binary));
+    }
+    seen
+}
+
+/// The probe state as it is, without probing.
+fn probe_seen() -> ProbeState {
+    *PROBE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// What the panel writes: what the installed MiraServe takes. Visitor lists
 /// and the whole-site password: with MiraServe 0.1.0 or later (before it only
@@ -413,28 +487,9 @@ static RELEASE_0_1: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[must_use]
 pub fn uses() -> amira_miraserve::features::Features {
     let Some(rt) = RUNTIME.get() else { return amira_miraserve::features::Features::default() };
-    let cached = PROBED.lock().ok().and_then(|p| *p);
-    let probed = match cached {
-        Some(f) => f,
-        None => match amira_miraserve::features::try_probe(Path::new(&rt.cfg.binary)) {
-            Ok(f) => {
-                let version = amira_miraserve::features::version(Path::new(&rt.cfg.binary));
-                RELEASE_0_1.store(amira_miraserve::features::is_release_0_1(version), std::sync::atomic::Ordering::Relaxed);
-                tracing::info!(headers = f.headers, file_tests = f.file_tests, access = f.access, basic_auth = f.basic_auth, owner_dir = f.owner_dir, ?version, "MiraServe features (probe)");
-                PROBE_FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut p) = PROBED.lock() {
-                    *p = Some(f);
-                }
-                f
-            }
-            Err(why) => {
-                tracing::error!("MiraServe features could not be probed: {why}");
-                PROBE_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-                amira_miraserve::features::Features::default()
-            }
-        },
-    };
-    let access_auth = rt.cfg.access_auth && (RELEASE_0_1.load(std::sync::atomic::Ordering::Relaxed) || rt.cfg.experimental_access_auth);
+    let state = probe_state(Path::new(&rt.cfg.binary));
+    let probed = state.features.unwrap_or_default();
+    let access_auth = rt.cfg.access_auth && (state.release_0_1 || rt.cfg.experimental_access_auth);
     // owner-dir: only when the binary also has the server-level ACME
     // webroot (MiraServe 1a77e01: the challenge answers come before
     // owner-dir, and no per-site ACME route is written). Never beside the
@@ -444,7 +499,66 @@ pub fn uses() -> amira_miraserve::features::Features {
     // cannot is REFUSED at the apply ([`refuse_unsafe_owner_dir`]), never
     // served without it.
     let owner_dir = owner_dir_on(probed.owner_dir, probed.acme_webroot);
-    amira_miraserve::features::Features { headers: probed.headers, file_tests: probed.file_tests, access: probed.access && access_auth, basic_auth: probed.basic_auth && access_auth, owner_dir, reload_json: probed.reload_json, acme_webroot: probed.acme_webroot, streamed_answers: probed.streamed_answers, http_serve: probed.http_serve }
+    amira_miraserve::features::Features { headers: probed.headers, file_tests: probed.file_tests, access: probed.access && access_auth, basic_auth: probed.basic_auth && access_auth, owner_dir, reload_json: probed.reload_json, acme_webroot: probed.acme_webroot, streamed_answers: probed.streamed_answers, http_serve: probed.http_serve, deny_list: probed.deny_list && rt.cfg.deny_lists }
+}
+
+/// The IP blocklists and Bot Protection's rules are enforced through address
+/// lists and labelled refusal rules (MiraServe 0.1.11+ with `deny-list`,
+/// `[web.miraserve] deny_lists` not switched off). Without a runtime (the
+/// Nginx product, tests): no.
+#[must_use]
+pub fn lists_in_use() -> bool {
+    RUNTIME.get().is_some() && uses().deny_list
+}
+
+/// The installed MiraServe takes address lists but `[web.miraserve]
+/// deny_lists = false` switched them off (the kill switch): IP blocklists
+/// and Bot Protection are then not enforced at all — never in the older
+/// `access` form, which holds 256 entries.
+#[must_use]
+pub fn lists_switched_off() -> bool {
+    let Some(rt) = RUNTIME.get() else { return false };
+    if rt.cfg.deny_lists {
+        return false;
+    }
+    let _ = uses();
+    probe_seen().features.is_some_and(|f| f.deny_list)
+}
+
+/// The probe could not be made: whether lists are in use is not known.
+#[must_use]
+pub fn probe_failed() -> bool {
+    // (Not asked yet counts as not known: nothing is written from defaults.)
+    RUNTIME.get().is_some() && probe_seen().features.is_none()
+}
+
+/// Address lists are wanted (`[web.miraserve] deny_lists` is not off) but
+/// the installed MiraServe could not be asked whether it takes them (the
+/// probe failed; asked again at every call until it answers). Not "not
+/// supported": a change is owed, never dropped, and refused only for now.
+#[must_use]
+pub fn lists_unknown() -> bool {
+    let _ = uses();
+    lists_unknown_seen()
+}
+
+/// The installed MiraServe could not be asked what it supports, whatever
+/// `deny_lists` says (asked again now). Nothing may be written from the
+/// defaults then.
+#[must_use]
+pub fn features_unknown() -> bool {
+    if RUNTIME.get().is_none() {
+        return false;
+    }
+    let _ = uses();
+    probe_failed()
+}
+
+/// [`lists_unknown`] from the last probe, without asking again (for a
+/// caller that has just called [`uses`]).
+#[must_use]
+pub fn lists_unknown_seen() -> bool {
+    RUNTIME.get().is_some_and(|rt| rt.cfg.deny_lists) && probe_failed()
 }
 
 /// owner-dir is written only with the server-level ACME webroot: then no
@@ -541,9 +655,20 @@ pub struct PanelState {
     pub local_hosts: Vec<String>,
     /// The IP blocklist (IP Database page): addresses every hosted site
     /// refuses with 403 (`access` deny lines in front of the site's own
-    /// list). EXPERIMENTAL ([`uses`]).
+    /// list). EXPERIMENTAL ([`uses`]). Not used with address lists
+    /// ([`lists_in_use`]: [`Self::guard`] instead).
     #[serde(default)]
     pub blocklist: Vec<String>,
+    /// The IP blocklists and Bot Protection's rules as address lists and
+    /// refusal rules of every hosted site (MiraServe 0.1.11+,
+    /// [`lists_in_use`]; written by [`set_guard`]). Never on the panel's own
+    /// sites.
+    #[serde(default, skip_serializing_if = "crate::services::ip_filters::GuardRefs::is_empty")]
+    pub guard: crate::services::ip_filters::GuardRefs,
+    /// Website → paths the AI Security Guard denies (403): refusal rules in
+    /// front of the site's own ([`set_guard_paths`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guard_paths: BTreeMap<String, Vec<String>>,
 }
 
 /// Everything read from the state folder.
@@ -1313,6 +1438,8 @@ pub fn server_model(rt: &Runtime, trusted_proxies: &[String]) -> ServerModel {
         // MiraServe 1a77e01+: the HTTP-01 answers for every host from the
         // server block (the per-site route is then not written: build()).
         acme_webroot: uses().acme_webroot.then(|| rt.cfg.acme_webroot.clone()),
+        // Set by build() when a hosted site names a list.
+        deny_list_exempt: None,
     }
 }
 
@@ -1322,7 +1449,7 @@ pub fn server_model(rt: &Runtime, trusted_proxies: &[String]) -> ServerModel {
 /// control for one folder. Writing the configuration anyway would make them
 /// silently public; the caller refuses instead. One line per kind and site.
 #[must_use]
-pub fn unrepresentable(state: &State, u: amira_miraserve::features::Features) -> Vec<String> {
+pub fn unrepresentable(state: &State, u: amira_miraserve::features::Features, lists_wanted: bool) -> Vec<String> {
     let mut out = Vec::new();
     for s in state.sites.iter().filter(|s| s.enabled) {
         if !u.file_tests && s.rewrites.iter().any(|r| r.if_file || r.if_regular_file) {
@@ -1341,16 +1468,44 @@ pub fn unrepresentable(state: &State, u: amira_miraserve::features::Features) ->
     if !u.access && !state.panel.blocklist.is_empty() {
         out.push("every site: the IP block list".to_owned());
     }
+    // Address lists and Bot Protection's refusal rules (MiraServe 0.1.11+)
+    // are stored: a binary that does not take them — or a probe that could
+    // not be made — never drops them from the configuration. Only the kill
+    // switch (`deny_lists = false`, `lists_wanted` false) leaves them out on
+    // purpose; a switch to an older MiraServe clears them (its loss was
+    // accepted first).
+    if lists_wanted && !u.deny_list && !state.panel.guard.is_empty() {
+        out.push("every site: the IP block lists and Bot Protection rules (address lists)".to_owned());
+    }
     out
+}
+
+/// The installed MiraServe could not be asked what it supports (its probe
+/// failed): NO configuration is written from the defaults that stand in for
+/// it — they would drop plain-HTTP serving, the ACME webroot, the access
+/// lines of an older MiraServe and more. MiraServe keeps the configuration
+/// it runs; the caller's change is owed or refused (try again).
+pub fn refuse_unknown_features() -> Result<(), AppError> {
+    if RUNTIME.get().is_none() {
+        return Ok(());
+    }
+    let _ = uses();
+    if probe_failed() {
+        tracing::error!("MiraServe configuration NOT written: the installed MiraServe could not be asked what it supports");
+        return Err(AppError::Unavailable(
+            "The web server configuration is NOT written: the installed MiraServe could not be asked what it supports (is the temporary folder full?). The running configuration stays; try again.".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// [`unrepresentable`] as the refusal of an apply.
 fn refuse_unrepresentable(state: &State) -> Result<(), AppError> {
-    let lost = unrepresentable(state, uses());
+    let lost = unrepresentable(state, uses(), RUNTIME.get().is_some_and(|rt| rt.cfg.deny_lists));
     if lost.is_empty() {
         return Ok(());
     }
-    let failed = PROBE_FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    let failed = probe_failed();
     tracing::error!(controls = %lost.join("; "), probe_failed = failed, "MiraServe configuration NOT written: it would drop stored security controls");
     Err(AppError::Conflict(format!(
         "The web server configuration is NOT written: {} stored security control(s) (visitor lists, passwords, protective rules) would be dropped — {}. The running configuration stays. The administrator finds the list in the panel's log.",
@@ -1377,7 +1532,7 @@ pub fn owner_dir_refusal(asked: bool, uses: amira_miraserve::features::Features,
 }
 
 fn refuse_unsafe_owner_dir(rt: &Runtime) -> Result<(), AppError> {
-    match owner_dir_refusal(rt.cfg.owner_dir, uses(), PROBE_FAILED.load(std::sync::atomic::Ordering::Relaxed)) {
+    match owner_dir_refusal(rt.cfg.owner_dir, uses(), probe_failed()) {
         None => Ok(()),
         Some(why) => {
             tracing::error!("MiraServe configuration NOT written: owner_dir = true cannot be honoured by the installed binary");
@@ -1544,14 +1699,29 @@ pub fn build(rt: &Runtime, state: &State, trusted_proxies: &[String]) -> (Server
     let mut hosted: Vec<&StoredSite> = state.sites.iter().filter(|s| s.enabled).collect();
     hosted.sort_by(|a, b| a.domain.cmp(&b.domain));
     let u = uses();
+    let lists = u.deny_list;
+    let switched_off = lists_switched_off();
+    let mut named_lists = false;
     sites.extend(hosted.into_iter().map(|s| {
         let mut m = site_model_with(s, &state.lbs, u);
         php_route_facts(&mut m, s, u.streamed_answers);
-        if u.access && !state.panel.blocklist.is_empty() {
+        if lists {
+            with_guard(&mut m, &state.panel.guard, &s.domain);
+            named_lists |= !m.deny_lists.is_empty();
+        }
+        // The `access` lines of a release before address lists stay until
+        // the first apply of the lists retires them (set_guard clears them
+        // in the same write): an upgrade never serves a moment without them.
+        // (The kill switch: nothing at all.)
+        if u.access && !state.panel.blocklist.is_empty() && !switched_off {
             with_blocklist(&mut m, &state.panel.blocklist);
         }
+        with_guard_paths(&mut m, state.panel.guard_paths.get(&s.domain).map(Vec::as_slice).unwrap_or_default(), lists);
         m
     }));
+    if !lists && !state.panel.guard.is_empty() {
+        tracing::error!("MiraServe address lists are stored but the installed MiraServe does not take them (or [web.miraserve] deny_lists = false): they are not written");
+    }
     // Plain HTTP: a site whose certificate has expired serves (only hosted
     // sites have an `http` node; the panel's own redirect).
     let next = settle_expiry(&mut sites, cert_not_after, chrono::Utc::now().timestamp());
@@ -1565,7 +1735,13 @@ pub fn build(rt: &Runtime, state: &State, trusted_proxies: &[String]) -> (Server
     // With the server-level ACME webroot (MiraServe 1a77e01+) no site gets the
     // per-site challenge route and its pass rule.
     let panel = PanelPaths { suspended_root: Some(rt.cfg.suspended_root.clone()), acme_webroot: (!server_webroot).then(|| rt.cfg.acme_webroot.clone()) };
-    (server_model(rt, trusted_proxies), sites, panel)
+    let mut server = server_model(rt, trusted_proxies);
+    // The exempt list only beside a deny list (it holds loopback and the
+    // panel's probe address, so a list never refuses the server itself).
+    if named_lists {
+        server.deny_list_exempt.clone_from(&state.panel.guard.exempt);
+    }
+    (server, sites, panel)
 }
 
 // ── commands ────────────────────────────────────────────────────────────────
@@ -1889,9 +2065,17 @@ async fn precheck(rt: &'static Runtime, site: &StoredSite) -> Result<(), AppErro
     let mut one = State { sites: vec![site.clone()], ..State::default() };
     let _ = usable_error_pages(rt, &mut one);
     let mut model = site_model(&one.sites[0], &state.lbs);
-    // With the server's block list, as the real apply builds it (a site's
-    // list that fits alone may not fit with the block list).
-    with_blocklist(&mut model, &state.panel.blocklist);
+    // With the server's block list, the address lists, the refusal rules and
+    // the guard's denied paths, as the real apply builds it (a site's rules
+    // that fit alone may not fit with them).
+    let u = uses();
+    if u.deny_list {
+        with_guard(&mut model, &state.panel.guard, &site.domain);
+    }
+    if u.access && !state.panel.blocklist.is_empty() && !lists_switched_off() {
+        with_blocklist(&mut model, &state.panel.blocklist);
+    }
+    with_guard_paths(&mut model, state.panel.guard_paths.get(&site.domain).map(Vec::as_slice).unwrap_or_default(), u.deny_list);
     // A certificate that is not a certificate with its own key is refused
     // here, before anything is saved.
     if let Some(pair) = model.tls.clone() {
@@ -1899,6 +2083,9 @@ async fn precheck(rt: &'static Runtime, site: &StoredSite) -> Result<(), AppErro
         model.tls = Some(copy);
     }
     let mut server = server_model(rt, &trusted());
+    if !model.deny_lists.is_empty() {
+        server.deny_list_exempt.clone_from(&state.panel.guard.exempt);
+    }
     if let Some(pair) = server.default_tls.clone() {
         if let Ok(copy) = install_cert(rt, "_default", &pair).await {
             server.default_tls = Some(copy);
@@ -1937,6 +2124,15 @@ async fn run_apply(rt: &'static Runtime, force_reload: bool, dry_run: bool) -> R
     let _maintenance = if dry_run || switch_lock_held() { crate::services::maintenance::Held::none() } else { crate::services::maintenance::shared().await? };
     let mut state = load_state(rt).await;
     refuse_unreadable(&state)?;
+    if let Err(e) = refuse_unknown_features() {
+        // Owed: the minute task makes this apply again once MiraServe
+        // answers its probe ([`activate_pending`]) — a certificate, redirect
+        // or page saved meanwhile is not left unserved.
+        if !dry_run {
+            PENDING_ACTIVATION.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        return Err(e);
+    }
     refuse_unrepresentable(&state)?;
     refuse_unsafe_owner_dir(rt)?;
     // A custom error page that is gone costs the page, never the site.
@@ -1979,9 +2175,21 @@ async fn run_apply(rt: &'static Runtime, force_reload: bool, dry_run: bool) -> R
     })
     .await
     .map_err(|e| AppError::Internal(format!("web server apply task failed: {e}")))?;
-    let (rejected, action, site_warnings) = result.map_err(apply_error)?;
+    let (rejected, action, site_warnings) = match result {
+        Ok(r) => r,
+        Err(e) => {
+            // An activation that failed put the previous file back: that is
+            // what runs.
+            if !dry_run && !write_only {
+                note_live_config(&rt.cfg.config_path);
+            }
+            return Err(apply_error(e));
+        }
+    };
     if !dry_run && !write_only {
         PENDING_ACTIVATION.store(false, std::sync::atomic::Ordering::SeqCst);
+        // What the panel's loopback probes need now ([`live_probe_needs`]).
+        note_live_config(&rt.cfg.config_path);
         if action.is_some() {
             drain_cert_removals(rt).await;
         }
@@ -2181,6 +2389,18 @@ pub async fn delete_site(domain: &str) -> Result<(), AppError> {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(AppError::Io(format!("remove site record {domain}: {e}"))),
+    }
+    // The guard's denied paths, address lists and refusal rules of the site
+    // go with it (the next apply of the lists rebuilds the rest: a
+    // surviving alias loses what it carried from this site).
+    if let Ok(mut p) = load_panel(rt).await {
+        let lists = p.guard.sites.remove(&domain).is_some();
+        let rules = p.guard.rules_site.remove(&domain).is_some();
+        if p.guard_paths.remove(&domain).is_some() || lists || rules {
+            if let Err(e) = write_json(&Path::new(&rt.cfg.state_dir).join("panel.json"), &p).await {
+                tracing::warn!(domain, error = %e, "the site's guard paths were not removed from the panel record");
+            }
+        }
     }
     // The copies the running configuration still names: removed after the
     // next applies.
@@ -2507,6 +2727,504 @@ pub fn with_blocklist(model: &mut SiteModel, blocklist: &[String]) {
     model.guard.access = list;
 }
 
+/// The address lists and refusal rules of the IP blocklists and Bot
+/// Protection on a hosted site (never the panel's own): its `deny-list`
+/// lines, and the refusal rules in front of its own rewrite rules.
+pub fn with_guard(model: &mut SiteModel, guard: &crate::services::ip_filters::GuardRefs, domain: &str) {
+    model.deny_lists = guard.lists_for(domain);
+    let mut rules = guard.rules_for(domain);
+    if !rules.is_empty() {
+        rules.append(&mut model.rewrites);
+        model.rewrites = rules;
+    }
+}
+
+/// The AI Security Guard's denied paths of a site as refusal rules (403)
+/// in front of its rewrite rules: exactly the file, or a folder and
+/// everything below it. `labels`: MiraServe 0.1.11+ names them in the
+/// access log (`deny="rewrite:guard-<n>"`). Only paths
+/// `amira_guard::exposure::safe_url_path` accepts.
+pub fn with_guard_paths(model: &mut SiteModel, paths: &[String], labels: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut rules: Vec<amira_miraserve::RewriteRule> = guard_path_rules(paths, labels);
+    rules.append(&mut model.rewrites);
+    model.rewrites = rules;
+}
+
+/// [`with_guard_paths`]'s rules. Pure.
+#[must_use]
+pub fn guard_path_rules(paths: &[String], labels: bool) -> Vec<amira_miraserve::RewriteRule> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for p in paths {
+        let Some(ctx) = amira_guard::exposure::deny_context(p) else { continue };
+        let Some(pattern) = ctx.strip_prefix("exp:") else { continue };
+        if !seen.insert(pattern.to_owned()) {
+            continue;
+        }
+        let mut r = amira_miraserve::RewriteRule::new(pattern, amira_miraserve::RewriteAction::Deny { status: 403 });
+        if labels {
+            r.label = Some(format!("guard-{}", out.len() + 1));
+        }
+        out.push(r);
+    }
+    out
+}
+
+/// Most paths the AI Security Guard denies on one site.
+pub const MAX_GUARD_PATHS: usize = 20;
+
+/// The hosted sites whose rewrite block MiraServe would not take with
+/// `state` (the panel's own rules, the site's and the guard's): site id ->
+/// (its number of rewrite rules when that is the reason, the message). A
+/// suspended site is counted in its unsuspended form — the rules come back
+/// with it. Such a site would be left out of the configuration, so a change
+/// that causes it is refused ([`newly_over`]).
+fn over_rule_cap(rt: &Runtime, state: &State) -> BTreeMap<String, (Option<usize>, String)> {
+    // Rendered as MiraServe gets it: with the rules the renderer adds itself
+    // (hidden paths, the ACME pass) and every length check.
+    let (_, sites, panel) = build(rt, state, &trusted());
+    sites
+        .into_iter()
+        .filter(|m| m.id != PANEL_SITE && m.id != WEBMAIL_SITE)
+        .filter_map(|mut m| {
+            m.suspended = false;
+            render::render_site(&m, &panel).err().map(|e| {
+                let msg = e.to_string();
+                (m.id.clone(), (rule_count_of(&msg), format!("{} ({msg})", m.id)))
+            })
+        })
+        .collect()
+}
+
+/// The number of rewrite rules a render error names ("<n> rewrite rules:
+/// MiraServe takes at most ..."), if it is about that. Pure.
+fn rule_count_of(msg: &str) -> Option<usize> {
+    let at = msg.find(" rewrite rules:")?;
+    msg[..at].rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// The sites of `after` a change puts over the cap: not over it `before`,
+/// or with more rules than before. A site over it already whose count stays
+/// or shrinks (a rule removed) is never the change's doing. Pure.
+fn newly_over(before: &BTreeMap<String, (Option<usize>, String)>, after: &BTreeMap<String, (Option<usize>, String)>) -> Vec<String> {
+    after
+        .iter()
+        .filter(|(id, (n, _))| match before.get(*id) {
+            None => true,
+            Some((b, _)) => matches!((b, n), (Some(b), Some(n)) if n > b),
+        })
+        .map(|(_, (_, msg))| msg.clone())
+        .collect()
+}
+
+/// The hosted sites MiraServe's check would leave out with `state` (a dry
+/// run of the whole configuration with the certificate copies MiraServe
+/// reads, as an apply's). For comparing two states: by site.
+async fn rejected_with(rt: &'static Runtime, state: &State) -> Result<Vec<amira_miraserve::apply::SiteFailure>, AppError> {
+    let (mut server, mut sites, panel) = build(rt, state, &trusted());
+    let _ = install_certs(rt, &mut server, &mut sites).await;
+    settle_carried(&mut sites);
+    // A suspended site is checked in its unsuspended form: its rules come
+    // back with it.
+    for m in &mut sites {
+        m.suspended = false;
+    }
+    let applier = applier(rt, &server);
+    tokio::task::spawn_blocking(move || applier.dry_run(&server, &sites, &panel))
+        .await
+        .map_err(|e| AppError::Internal(format!("web server check task failed: {e}")))?
+        .map_err(apply_error)
+}
+
+/// The AI Security Guard's denied paths of `domain` as recorded.
+pub async fn guard_paths_of(domain: &str) -> Result<Vec<String>, AppError> {
+    let rt = rt()?;
+    let p = load_panel(rt).await.map_err(|e| AppError::Internal(format!("the web server's panel record cannot be read: {e}")))?;
+    Ok(p.guard_paths.get(&domain.to_lowercase()).cloned().unwrap_or_default())
+}
+
+/// The AI Security Guard's denied paths of `domain` (empty: none). Saved;
+/// the caller reloads. `Ok(false)`: nothing changed.
+pub async fn set_guard_paths(domain: &str, paths: &[String]) -> Result<bool, AppError> {
+    let rt = rt()?;
+    let domain = safe_name(domain)?;
+    let _guard = config_lock().await?;
+    Ok(write_guard_paths_locked(rt, &domain, paths).await?.is_some())
+}
+
+/// [`set_guard_paths`] for a caller that holds the configuration lock:
+/// `Some(previous paths)` when the record changed.
+async fn write_guard_paths_locked(rt: &'static Runtime, domain: &str, paths: &[String]) -> Result<Option<Vec<String>>, AppError> {
+    let path = Path::new(&rt.cfg.state_dir).join("panel.json");
+    let mut p = load_panel(rt).await.map_err(|e| AppError::Internal(format!("the web server's panel record cannot be read: {e}")))?;
+    let mut want: Vec<String> = paths.iter().filter(|x| amira_guard::exposure::safe_url_path(x)).cloned().collect();
+    want.sort();
+    want.dedup();
+    let before = p.guard_paths.get(domain).cloned().unwrap_or_default();
+    if before == want {
+        return Ok(None);
+    }
+    if want.len() > MAX_GUARD_PATHS {
+        return Err(AppError::Validation(format!("{domain} already has {MAX_GUARD_PATHS} paths blocked by the AI Security Guard: remove the files from the public folder and undo older blocks first")));
+    }
+    if want.is_empty() {
+        p.guard_paths.remove(domain);
+    } else {
+        p.guard_paths.insert(domain.to_owned(), want);
+    }
+    // Only paths added can overflow a site's rules: an Undo (paths taken
+    // away) is never held up by another site's state.
+    let adds = want_added(&before, p.guard_paths.get(domain).map(Vec::as_slice).unwrap_or_default());
+    let current = load_state(rt).await;
+    let mut state = current.clone();
+    state.panel.guard_paths.clone_from(&p.guard_paths);
+    // Only a site this block puts over the cap (never another site that is
+    // over it already).
+    let over = if adds { newly_over(&over_rule_cap(rt, &current), &over_rule_cap(rt, &state)) } else { Vec::new() };
+    if !over.is_empty() {
+        return Err(AppError::Validation(format!("the site could not be written with this block (MiraServe takes {} rewrite rules per site): {}", amira_miraserve::render::MAX_REWRITE_RULES, over.join("; "))));
+    }
+    write_json(&path, &p).await?;
+    Ok(Some(before))
+}
+
+/// `after` holds a path `before` does not. Pure.
+fn want_added(before: &[String], after: &[String]) -> bool {
+    after.iter().any(|p| !before.contains(p))
+}
+
+/// The AI Security Guard's denied paths of `domain` become `paths` and
+/// MiraServe runs them, under the maintenance lock's share and ONE hold of
+/// the configuration lock: from reading the old paths through the reload
+/// and, when MiraServe does not take them (refused, deferred, the site
+/// left out), putting them back — no other writer activates or overwrites
+/// them in between. `Ok(false)`: nothing changed.
+pub async fn apply_guard_paths(domain: &str, paths: &[String]) -> Result<bool, AppError> {
+    let rt = rt()?;
+    let domain = safe_name(domain)?;
+    let _maintenance = crate::services::maintenance::shared().await?;
+    let _guard = config_lock().await?;
+    let Some(old) = write_guard_paths_locked(rt, &domain, paths).await? else { return Ok(false) };
+    let applied = match reload_locked(rt).await {
+        Ok(o) if o.activated => ensure_served(&domain),
+        Ok(_) => Err(AppError::SystemCommand("the web server's reload is deferred (an upgrade is running); try again when it is over".to_owned())),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = applied {
+        tracing::error!(error = %e, domain, "MiraServe did not take the guard's deny rules, putting them back");
+        match write_guard_paths_locked(rt, &domain, &old).await {
+            Err(r) => tracing::error!(error = %r, domain, "could not put the guard's deny rules back"),
+            Ok(_) => {
+                if let Err(r) = reload_locked(rt).await {
+                    tracing::error!(error = %r, domain, "MiraServe did not reload after the guard's deny rules were put back");
+                }
+            }
+        }
+        return Err(e);
+    }
+    Ok(true)
+}
+
+/// The owed-apply marker: address lists that the panel's database holds and
+/// MiraServe does not enforce yet (an apply was refused or deferred). Kept
+/// in the state folder so a restart still owes it; the minute task of
+/// [`crate::services::web_guard`] tries again while it is there.
+const LISTS_OWED: &str = ".amira-deny-dirty";
+static OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// An apply of the address lists is owed (see [`LISTS_OWED`]).
+#[must_use]
+pub fn lists_owed() -> bool {
+    OWED.load(std::sync::atomic::Ordering::SeqCst) || RUNTIME.get().is_some_and(|rt| Path::new(&rt.cfg.state_dir).join(LISTS_OWED).exists())
+}
+
+/// Generation of the owed marker: every [`mark_lists_owed`] counts one.
+/// An apply clears the marker only when nobody marked it again after the
+/// apply read its inputs ([`clear_lists_owed_if`]): an exempt-list input
+/// changed meanwhile (without the change lock) stays owed.
+// (Starts at 1: 0 is "never clear", also right after a restart.)
+static OWED_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The current generation of the owed marker (read before an apply loads
+/// its inputs).
+#[must_use]
+pub fn owed_generation() -> u64 {
+    OWED_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Mark an apply of the address lists owed; returns the new generation.
+/// Best effort on disk: a marker that cannot be written is still held in
+/// memory for this process.
+pub async fn mark_lists_owed() -> u64 {
+    let _one = OWED_LOCK.lock().await;
+    let g = OWED_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    OWED.store(true, std::sync::atomic::Ordering::SeqCst);
+    write_owed_marker(true).await;
+    g
+}
+
+/// Clear the owed marker when its generation is still `seen` (the apply
+/// that activated read every input marked up to then). A mark that comes
+/// in while it is cleared puts it back.
+/// [`clear_lists_owed_if`] for an apply that is not [`set_guard`] (the
+/// `access` lines of an older MiraServe).
+pub async fn clear_owed(seen: u64) {
+    clear_lists_owed_if(seen).await;
+}
+
+async fn clear_lists_owed_if(seen: u64) {
+    // One mark or clear at a time: a mark never lands between the check
+    // and the removal of the marker file.
+    let _one = OWED_LOCK.lock().await;
+    if seen == 0 || owed_generation() != seen {
+        return;
+    }
+    OWED.store(false, std::sync::atomic::Ordering::SeqCst);
+    write_owed_marker(false).await;
+}
+
+/// Serializes [`mark_lists_owed`] and [`clear_lists_owed_if`].
+static OWED_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn write_owed_marker(owed: bool) {
+    let Some(rt) = RUNTIME.get() else { return };
+    let marker = Path::new(&rt.cfg.state_dir).join(LISTS_OWED);
+    let r = if owed { tokio::fs::write(&marker, b"owed\n").await } else { tokio::fs::remove_file(&marker).await.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) };
+    if let Err(e) = r {
+        tracing::warn!(marker = %marker.display(), error = %e, "MiraServe address lists: the owed-apply marker could not be changed");
+    }
+}
+
+/// Have the root helper write one list file; returns its name, which must
+/// be the one the panel computed from the same bytes.
+async fn write_list_file(rt: &Runtime, file: &crate::services::ip_filters::ListFile) -> Result<(), AppError> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut child = tokio::process::Command::new("sudo")
+        .args(["-n", &rt.cfg.cert_helper, "list-write"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::SystemCommand(format!("the address-list helper could not be started: {e}")))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| AppError::Internal("no stdin for the address-list helper".to_owned()))?;
+    let input = format!("kind {}\n{}", file.kind, file.text);
+    let writer = tokio::spawn(async move {
+        let r = stdin.write_all(input.as_bytes()).await;
+        drop(stdin);
+        r
+    });
+    let out = child.wait_with_output().await.map_err(|e| AppError::SystemCommand(format!("the address-list helper failed: {e}")))?;
+    let _ = writer.await;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>();
+        return Err(AppError::SystemCommand(format!("the address list '{}' could not be written: {why}", file.kind)));
+    }
+    let printed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if printed != file.file_name() {
+        return Err(AppError::SystemCommand(format!("the address-list helper wrote '{printed}', the panel expected '{}'", file.file_name())));
+    }
+    Ok(())
+}
+
+/// Remove list files no file in MiraServe's configuration folder names
+/// (the root helper decides from that folder). Best effort.
+async fn prune_lists(rt: &Runtime) {
+    match tokio::process::Command::new("sudo").args(["-n", &rt.cfg.cert_helper, "list-prune"]).stdin(std::process::Stdio::null()).output().await {
+        Ok(o) if o.status.success() => {
+            let gone = String::from_utf8_lossy(&o.stdout);
+            let n = gone.lines().filter(|l| !l.is_empty()).count();
+            if n > 0 {
+                tracing::debug!(removed = n, "MiraServe address lists: old files removed");
+            }
+        }
+        Ok(o) => tracing::warn!(error = %String::from_utf8_lossy(&o.stderr).trim(), "MiraServe address lists: old files not removed"),
+        Err(e) => tracing::warn!(error = %e, "MiraServe address lists: the helper did not run"),
+    }
+}
+
+/// Put the address lists and refusal rules into service: the root helper
+/// writes `files` (content-named, never changed), the record names them
+/// ([`PanelState::guard`]) and MiraServe reloads — all under one hold of
+/// the configuration lock, so no other writer activates a record that is
+/// put back. When MiraServe refuses (or the reload is deferred), the
+/// record is put back — MiraServe keeps enforcing the previous lists — the
+/// apply stays owed and the error says why. Old files go once MiraServe
+/// runs the new configuration. `seen`: the owed generation read before the
+/// caller loaded its inputs ([`owed_generation`]).
+pub async fn set_guard(files: &[crate::services::ip_filters::ListFile], refs: crate::services::ip_filters::GuardRefs, seen: u64) -> Result<(), AppError> {
+    let rt = rt()?;
+    if !lists_in_use() {
+        return Err(not_yet("IP block list and Bot Protection rules"));
+    }
+    let path = Path::new(&rt.cfg.state_dir).join("panel.json");
+    // The list files first, outside the configuration lock (other web
+    // edits do not wait for them): content-named, never changed, and a new
+    // one is kept by the pruning for 15 minutes even before a configuration
+    // names it.
+    for f in files {
+        // A refused write (the folder's caps: old lists not pruned yet,
+        // because no apply has activated since) prunes what no
+        // configuration names any more (the helper keeps those named and
+        // the 15-minute grace) and tries once more.
+        if let Err(e) = write_list_file(rt, f).await {
+            tracing::warn!(error = %e, "MiraServe address lists: a list was not written; old lists are pruned and it is tried again");
+            prune_lists(rt).await;
+            write_list_file(rt, f).await?;
+        }
+    }
+    let guard = config_lock().await?;
+    let mut p = load_panel(rt).await.map_err(|e| AppError::Internal(format!("the web server's panel record cannot be read: {e}")))?;
+    let previous = p.clone();
+    if p.guard == refs && p.blocklist.is_empty() && !lists_owed() {
+        return Ok(());
+    }
+    p.guard = refs;
+    // The `access` lines of older releases are replaced by the lists.
+    p.blocklist.clear();
+    // A site whose rewrite block would overflow would be left out of
+    // the configuration: refused instead (nothing is saved).
+    let current = load_state(rt).await;
+    let mut state = current.clone();
+    state.panel.guard.clone_from(&p.guard);
+    state.panel.blocklist.clear();
+    // Only a site the change puts over the cap: a removal, or a change of
+    // the lists alone, is never refused for a site over it already.
+    let over = newly_over(&over_rule_cap(rt, &current), &over_rule_cap(rt, &state));
+    if !over.is_empty() {
+        return Err(AppError::Validation(format!(
+            "with Bot Protection's rules these sites could not be written (MiraServe takes {} rewrite rules per site): {}. Remove rules (or the site's imported .htaccess rules) first",
+            amira_miraserve::render::MAX_REWRITE_RULES,
+            over.join("; ")
+        )));
+    }
+    // A rule MiraServe refuses (a pattern its own regular expressions do
+    // not take) must never leave a site out: checked before it is saved.
+    if p.guard.rules_every != previous.guard.rules_every || p.guard.rules_site != previous.guard.rules_site {
+        // By site: a site left out already is not the change's doing, even
+        // when its reasons change (a count that shrinks).
+        let before = rejected_with(rt, &current).await?;
+        let after = rejected_with(rt, &state).await?;
+        let new: Vec<String> = after.iter().filter(|r| !before.iter().any(|b| b.id == r.id)).map(ToString::to_string).collect();
+        if !new.is_empty() {
+            return Err(AppError::Validation(format!(
+                "MiraServe refuses these Bot Protection rules (nothing was changed): {}",
+                new.join("; ").chars().take(600).collect::<String>()
+            )));
+        }
+    }
+    // Owed from here until MiraServe runs it. Cleared at activation only
+    // when nobody marked in between (`seen` was read before the inputs).
+    let mine = mark_lists_owed().await;
+    let clear_with = if mine == seen + 1 { mine } else { 0 };
+    write_json(&path, &p).await?;
+    let applied = reload_locked(rt).await;
+    match applied {
+        Ok(o) if o.activated => {
+            clear_lists_owed_if(clear_with).await;
+            // (Pruning reads the configuration under the helper's own lock.)
+            drop(guard);
+            prune_lists(rt).await;
+            Ok(())
+        }
+        // The switch's own conversion stages the configuration (written and
+        // checked; the switch starts MiraServe with it): its success. Still
+        // owed, so the panel applies once more after the switch. Only that
+        // process: anywhere else a change MiraServe does not run is not done.
+        Ok(_) if write_only() => Ok(()),
+        // Deferred (an upgrade or a switch is running): the record goes back
+        // to what runs, so the deferred reload activates no change the
+        // caller takes back; the apply stays owed.
+        Ok(_) => {
+            put_back_guard(rt, &path, &previous).await;
+            Err(AppError::SystemCommand("the web server's reload is deferred (an upgrade or a web server switch is running): nothing was changed; the panel applies the address lists again once it is over".to_owned()))
+        }
+        Err(e) => {
+            // What MiraServe runs is the previous configuration: the record
+            // says so again, and the apply stays owed.
+            put_back_guard(rt, &path, &previous).await;
+            tracing::error!(error = %e, "MiraServe did not take the address lists; the previous ones stay in force");
+            // The error keeps its kind: a reload that failed (an operational
+            // error, owed) is not a refusal of the lists themselves.
+            Err(match e {
+                AppError::Validation(m) => AppError::Validation(format!("MiraServe did not take the address lists; the previous ones stay in force: {m}")),
+                other => other,
+            })
+        }
+    }
+}
+
+/// The switch to a MiraServe that does not use address lists (an older
+/// binary, or the kill switch): the address lists and refusal rules an
+/// earlier MiraServe period stored are cleared (their loss was listed
+/// before the switch), and the `access` lines too when `blocklist_too`
+/// (this binary has none, or the kill switch is off). Saved only; the
+/// conversion writes the configuration.
+pub async fn clear_guard(blocklist_too: bool) -> Result<(), AppError> {
+    let rt = rt()?;
+    let _guard = config_lock().await?;
+    let path = Path::new(&rt.cfg.state_dir).join("panel.json");
+    let mut p = load_panel(rt).await.map_err(|e| AppError::Internal(format!("the web server's panel record cannot be read: {e}")))?;
+    if p.guard.is_empty() && (!blocklist_too || p.blocklist.is_empty()) {
+        return Ok(());
+    }
+    p.guard = crate::services::ip_filters::GuardRefs::default();
+    if blocklist_too {
+        p.blocklist.clear();
+    }
+    write_json(&path, &p).await
+}
+
+/// The address lists and refusal rules MiraServe must NOT enforce (the kill
+/// switch, or a MiraServe without lists): the record drops them (and the
+/// `access` lines too when `blocklist_too`) and MiraServe reloads until a
+/// configuration without them runs. `reload_anyway`: reload even when the
+/// record is already clear (an earlier attempt cleared it but MiraServe did
+/// not take the configuration). `Err`: MiraServe still runs the previous
+/// configuration (the caller keeps the apply owed).
+pub async fn retire_guard(blocklist_too: bool, reload_anyway: bool) -> Result<(), AppError> {
+    let rt = rt()?;
+    // Never from defaults that stand in for an unanswered probe.
+    refuse_unknown_features()?;
+    let _guard = config_lock().await?;
+    let path = Path::new(&rt.cfg.state_dir).join("panel.json");
+    let mut p = load_panel(rt).await.map_err(|e| AppError::Internal(format!("the web server's panel record cannot be read: {e}")))?;
+    let changed = !p.guard.is_empty() || (blocklist_too && !p.blocklist.is_empty());
+    if changed {
+        p.guard = crate::services::ip_filters::GuardRefs::default();
+        if blocklist_too {
+            p.blocklist.clear();
+        }
+        write_json(&path, &p).await?;
+    }
+    if !changed && !reload_anyway {
+        return Ok(());
+    }
+    match reload_locked(rt).await {
+        Ok(o) if o.activated => Ok(()),
+        Ok(_) if write_only() => Ok(()),
+        Ok(_) => Err(AppError::SystemCommand("the web server's reload is deferred (an upgrade is running): the panel applies it again once it is over".to_owned())),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`set_guard`]'s compensation (the caller holds the configuration lock):
+/// the record names the lists MiraServe runs again.
+async fn put_back_guard(rt: &Runtime, path: &Path, previous: &PanelState) {
+    match load_panel(rt).await {
+        Ok(mut now) => {
+            now.guard = previous.guard.clone();
+            now.blocklist.clone_from(&previous.blocklist);
+            if let Err(we) = write_json(path, &now).await {
+                tracing::error!(error = %we, "MiraServe address lists: the previous record could not be put back");
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "MiraServe address lists: the record could not be read to put the previous one back"),
+    }
+}
+
 /// IP Database on MiraServe (experimental): the merged blocklist for every
 /// hosted site. MiraServe takes at most 256 lines per site — a longer list
 /// is refused (a feed of thousands needs Nginx's `geo`).
@@ -2787,14 +3505,53 @@ pub async fn test() -> Result<(), AppError> {
 /// `nginx::reload_nginx`: write the file from the records and reload (the
 /// reload also re-reads certificate files).
 /// A configuration was written while a switch held its lock and not yet
-/// activated ([`run_apply`]).
+/// activated, or an apply was stopped by a failed probe ([`run_apply`]).
 static PENDING_ACTIVATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// After a switch between the web servers: activate the configuration the
-/// panel wrote while the switch held its lock — a restart when a listener
+/// What the running MiraServe configuration means for the panel's loopback
+/// probes ([`ip_filters::loopback_probe_header`]): noted at every
+/// activation, read from the file until the first one.
+static LIVE_PROBE_NEEDS: std::sync::Mutex<Option<crate::services::ip_filters::ProbeNeeds>> = std::sync::Mutex::new(None);
+
+/// The configuration at `path` is what MiraServe runs now (at start, after
+/// an activation, after a roll back). A file that cannot be read is not
+/// noted: what was known stays, and it is read again when asked.
+fn note_live_config(path: &str) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => *LIVE_PROBE_NEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(crate::services::ip_filters::probe_needs(&text)),
+        Err(e) => tracing::warn!(path, error = %e, "MiraServe's configuration could not be read (asked again when needed)"),
+    }
+}
+
+/// [`crate::services::ip_filters::ProbeNeeds`] of what MiraServe runs: the
+/// configuration last activated, else the file it started with. Without a
+/// runtime: none.
+#[must_use]
+pub fn live_probe_needs() -> crate::services::ip_filters::ProbeNeeds {
+    let Some(rt) = RUNTIME.get() else { return crate::services::ip_filters::ProbeNeeds::default() };
+    if let Some(n) = *LIVE_PROBE_NEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        return n;
+    }
+    // (Noted at `init` before any task; read again only when that read
+    // failed.)
+    note_live_config(&rt.cfg.config_path);
+    LIVE_PROBE_NEEDS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or_default()
+}
+
+/// After a switch between the web servers, or once MiraServe answers a
+/// probe that had failed: activate the configuration the panel wrote while
+/// the switch held its lock (or the apply the failed probe stopped) — a restart when a listener
 /// or the sandbox differs from what MiraServe started with. `Ok(false)`:
 /// nothing was pending.
 pub async fn activate_pending() -> Result<bool, AppError> {
+    // A failed probe is asked again here (every minute), whether or not
+    // anything waits.
+    if let Some(rt) = RUNTIME.get() {
+        if probe_failed() && !PROBING.load(std::sync::atomic::Ordering::Acquire) {
+            let binary = PathBuf::from(&rt.cfg.binary);
+            let _ = tokio::task::spawn_blocking(move || run_probe(&binary)).await;
+        }
+    }
     if !PENDING_ACTIVATION.load(std::sync::atomic::Ordering::SeqCst) || crate::services::webserver::switch_in_progress() {
         return Ok(false);
     }
@@ -2988,6 +3745,11 @@ pub async fn reload_with_outcome() -> Result<ApplyOutcome, AppError> {
     let rt = rt()?;
     // Under the configuration lock: the decision and the apply.
     let _guard = config_lock().await?;
+    reload_locked(rt).await
+}
+
+/// [`reload_with_outcome`] for a caller that holds the configuration lock.
+async fn reload_locked(rt: &'static Runtime) -> Result<ApplyOutcome, AppError> {
     match GATE.decide(crate::services::webserver::upgrade_in_progress()) {
         Decision::Defer { start_waiter } => {
             if start_waiter {
@@ -3035,6 +3797,7 @@ pub async fn write_config() -> Result<Vec<String>, AppError> {
     refresh_error_pages(rt).await;
     let mut state = load_state(rt).await;
     refuse_unreadable(&state)?;
+    refuse_unknown_features()?;
     refuse_unrepresentable(&state)?;
     refuse_unsafe_owner_dir(rt)?;
     let _ = usable_error_pages(rt, &mut state);
@@ -3237,21 +4000,29 @@ mod tests {
     #[test]
     fn stored_security_controls_are_never_dropped_silently() {
         use amira_miraserve::features::Features;
-        let all = Features { headers: true, file_tests: true, access: true, basic_auth: true, owner_dir: true, reload_json: false, acme_webroot: false, streamed_answers: false, http_serve: false };
+        let all = Features { headers: true, file_tests: true, access: true, basic_auth: true, owner_dir: true, reload_json: false, acme_webroot: false, streamed_answers: false, http_serve: false, deny_list: false };
         let mut state = State::default();
         let mut site = php("a.example");
         site.access.insert(String::new(), vec![amira_miraserve::AccessRule { allow: false, source: "192.0.2.7".into() }]);
         site.protected.push(StoredProtected { folder: "/".into(), users_file: "/etc/miraserve/auth/a.example.htpasswd".into(), realm: "R".into() });
         state.sites.push(site);
-        assert!(unrepresentable(&state, all).is_empty());
+        assert!(unrepresentable(&state, all, true).is_empty());
         // A probe that failed (or a binary without them): both are named.
-        let lost = unrepresentable(&state, Features::default());
+        let lost = unrepresentable(&state, Features::default(), true);
         assert!(lost.iter().any(|l| l.contains("visitor")) && lost.iter().any(|l| l.contains("password")), "{lost:?}");
         state.panel.blocklist = vec!["198.51.100.0/24".into()];
-        assert!(unrepresentable(&state, Features { access: false, ..all }).iter().any(|l| l.contains("block list")));
+        assert!(unrepresentable(&state, Features { access: false, ..all }, true).iter().any(|l| l.contains("block list")));
         // A folder's protection can never be written: always named.
         state.sites[0].protected[0].folder = "members".into();
-        assert!(unrepresentable(&state, all).iter().any(|l| l.contains("password")));
+        assert!(unrepresentable(&state, all, true).iter().any(|l| l.contains("password")));
+        // Stored address lists: a binary without them (or a failed probe)
+        // is refused; the kill switch is not.
+        let mut g = State::default();
+        g.panel.guard.every_site.push(amira_miraserve::model::DenyList { path: "/etc/miraserve/lists/feeds-0123456789abcdef.list".into(), label: "feeds".into() });
+        assert!(unrepresentable(&g, all, true).iter().any(|l| l.contains("address lists")));
+        assert!(unrepresentable(&g, Features::default(), true).iter().any(|l| l.contains("address lists")));
+        assert!(unrepresentable(&g, Features { deny_list: true, ..all }, true).is_empty());
+        assert!(unrepresentable(&g, all, false).is_empty());
     }
 
     #[test]
@@ -3504,12 +4275,12 @@ mod tests {
         assert!(r564.guard.access.is_empty() && r564.guard.basic_auth.is_none(), "access and passwords stay off without the switch");
         assert_eq!(r564.rewrites.len(), 2);
 
-        let all = site_model_with(&site, &[], Features { headers: true, file_tests: true, access: true, basic_auth: true, owner_dir: false, reload_json: false, acme_webroot: false, streamed_answers: false, http_serve: false });
+        let all = site_model_with(&site, &[], Features { headers: true, file_tests: true, access: true, basic_auth: true, owner_dir: false, reload_json: false, acme_webroot: false, streamed_answers: false, http_serve: false, deny_list: false });
         assert_eq!(all.guard.access, vec![AccessRule { allow: false, source: "192.0.2.7".into() }]);
         assert!(all.guard.basic_auth.is_none(), "a folder's password is never written (site level only)");
         let mut whole = site.clone();
         whole.protected = vec![StoredProtected { folder: "/".into(), users_file: "/etc/nginx/amira-auth/x/y.htpasswd".into(), realm: "Members".into() }];
-        let all = site_model_with(&whole, &[], Features { headers: true, file_tests: true, access: true, basic_auth: true, owner_dir: false, reload_json: false, acme_webroot: false, streamed_answers: false, http_serve: false });
+        let all = site_model_with(&whole, &[], Features { headers: true, file_tests: true, access: true, basic_auth: true, owner_dir: false, reload_json: false, acme_webroot: false, streamed_answers: false, http_serve: false, deny_list: false });
         assert!(all.guard.basic_auth.as_ref().is_some_and(|b| b.realm == "Members"));
         let text = amira_miraserve::render::render_site(&all, &PanelPaths { suspended_root: Some("/opt/s".into()), acme_webroot: None }).unwrap();
         assert!(text.contains("basic-auth \"/etc/nginx/amira-auth/x/y.htpasswd\" realm=\"Members\""), "{text}");
@@ -3687,7 +4458,7 @@ mod tests {
         assert!(text.contains("try-files \"{path}\" \"{path}/\" \"/index.html\""));
 
         let mut state = State::default();
-        state.panel = PanelState { hostname: Some("panel.example.com".into()), cert: Some("/opt/amira-solo/ssl/p/fullchain.pem".into()), key: Some("/opt/amira-solo/ssl/p/privkey.pem".into()), webmail_host: Some("webmail.example.com".into()), acme_hosts: vec![], local_hosts: vec![], blocklist: vec![] };
+        state.panel = PanelState { hostname: Some("panel.example.com".into()), cert: Some("/opt/amira-solo/ssl/p/fullchain.pem".into()), key: Some("/opt/amira-solo/ssl/p/privkey.pem".into()), webmail_host: Some("webmail.example.com".into()), acme_hosts: vec![], local_hosts: vec![], blocklist: vec![], ..PanelState::default() };
         let token = "Zm9vYmFyYmF6cXV4X2Zvby1iYXItYmF6LXF1eF8wMTIzNDU";
         state.terminals = vec![
             StoredTool { port: 10042, token: token.into(), kind: "terminal".into() },
@@ -3995,7 +4766,7 @@ mod tests {
             sites: vec![plain, wp, gone, app, lb_site],
             lbs: vec![StoredLb { name: "lb_example_main".into(), backends: vec![("10.0.0.5:8001".into(), 1), ("10.0.0.6:8001".into(), 3)], algorithm: "least_conn".into(), health: Some(StoredHealth { path: "/health".into(), interval_secs: 10, timeout_secs: Some(3), retries: Some(2) }), domain: None }],
             terminals: vec![StoredTool { port: 10042, token: "Zm9vYmFyYmF6cXV4X2Zvby1iYXItYmF6".into(), kind: "terminal".into() }, StoredTool { port: 10043, token: "Zm9vYmFyYmF6cXV4X2Zvby1iYXItYmF6".into(), kind: "codeserver".into() }],
-            panel: PanelState { hostname: Some("panel.example.com".into()), cert: Some(p("ssl/panel.crt")), key: Some(p("ssl/panel.key")), webmail_host: Some("webmail.example.com".into()), acme_hosts: vec!["new.example.com".into()], local_hosts: vec!["[2001:db8::7]".into(), "[2001:db8::77]".into()], blocklist: vec![] },
+            panel: PanelState { hostname: Some("panel.example.com".into()), cert: Some(p("ssl/panel.crt")), key: Some(p("ssl/panel.key")), webmail_host: Some("webmail.example.com".into()), acme_hosts: vec!["new.example.com".into()], local_hosts: vec!["[2001:db8::7]".into(), "[2001:db8::77]".into()], blocklist: vec![], ..PanelState::default() },
             unreadable: vec![],
         };
         // PHP sockets live under the socket tree of this fixture, not /run/php.
@@ -4027,8 +4798,17 @@ mod tests {
         // webmail too) has a block — its last rule refuses hidden paths, as
         // the Nginx product's `location ~ /\.(?!well-known)`. Proxies have none.
         let hidden = format!("rule {} deny=403\n", amira_miraserve::kdl::string("p", &amira_miraserve::render::hidden_path_pattern()).unwrap());
-        assert_eq!(text.matches("    rewrite {\n").count(), 5, "{text}");
+        // Five such blocks, and the one of www.a.example (it redirects): the
+        // site's refusal rules (hotlink, the User-Agent rule) before its redirect.
+        assert_eq!(text.matches("    rewrite {\n").count(), 6, "{text}");
         assert_eq!(text.matches(hidden.as_str()).count(), 5, "every block has the hidden-path rule (the panel's too)\n{text}");
+        let www = text.find("site \"www.a.example\" {\n").expect("the names that redirect");
+        let www_block = &text[www..www + text[www..].find("\n}\n").unwrap()];
+        // The owner's regex redirect and the imported `RewriteRule ^static/ - [L]`
+        // stay as passes in their places (exceptions to the later refusals).
+        let refusals: Vec<usize> = ["    rewrite {\n", "acme-challenge/\" pass=#true", "rule \"^/item/(\\\\d+)\\\\.html$\" pass=#true", "not-header \"Referer\"", "rule \"^/static/\" pass=#true", "deny=403 header=\"User-Agent=", "    route \"/.well-known/acme-challenge/*\"", "redirect \"https://a.example{uri}\""].iter().map(|needle| www_block.find(needle).unwrap_or_else(|| panic!("{needle} missing in\n{www_block}"))).collect();
+        assert!(refusals.windows(2).all(|w| w[0] < w[1]), "{www_block}");
+        assert!(!www_block.contains(hidden.as_str()) && !www_block.contains("if-not-file") && !www_block.contains("shop.example.com"), "{www_block}");
         // Right after the certificate authority's path, before the owner's and the imported rules.
         assert!(block.find(hidden.as_str()).unwrap() < block.find("redirect=\"https://shop.example.com/p/$1\" status=302").unwrap(), "{block}");
         assert!(block.find("acme-challenge/\" pass=#true").unwrap() < block.find(hidden.as_str()).unwrap(), "{block}");
@@ -4221,5 +5001,115 @@ mod tests {
         assert_eq!(serde_json::from_str::<StoredSite>(&json).unwrap(), site);
         let minimal: StoredSite = serde_json::from_str(r#"{"domain":"a.example","kind":{"type":"proxy","port":3000}}"#).unwrap();
         assert!(minimal.enabled && !minimal.suspended && minimal.cert.is_none());
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+
+    /// An apply clears the owed marker only when nothing was marked after
+    /// it read its inputs; a later mark always stays.
+    /// The cap refuses only what a change makes worse: a site over it
+    /// already whose count shrinks or stays is not refused; a new one, or
+    /// one that grows, is.
+    #[test]
+    fn only_a_site_the_change_puts_over_the_cap_is_refused() {
+        assert_eq!(rule_count_of("invalid site: 210 rewrite rules: MiraServe takes at most 200 per site"), Some(210));
+        assert_eq!(rule_count_of("a regular expression MiraServe does not take"), None);
+        let m = |v: &[(&str, Option<usize>)]| -> BTreeMap<String, (Option<usize>, String)> { v.iter().map(|(id, n)| ((*id).to_owned(), (*n, format!("{id} ({n:?})")))).collect() };
+        let before = m(&[("a.test", Some(210))]);
+        assert!(newly_over(&before, &m(&[("a.test", Some(209))])).is_empty(), "a removal on a site over the cap");
+        assert!(newly_over(&before, &m(&[("a.test", Some(210))])).is_empty(), "another site's change");
+        assert_eq!(newly_over(&before, &m(&[("a.test", Some(211))])).len(), 1, "it grows");
+        assert_eq!(newly_over(&before, &m(&[("a.test", Some(210)), ("b.test", Some(201))])), vec!["b.test (Some(201))".to_owned()]);
+    }
+
+    /// An Undo of a Guard path adds nothing: the rule cap is not asked.
+    #[test]
+    fn guard_path_undo_adds_nothing() {
+        let v = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(!super::want_added(&v(&["/a", "/b"]), &v(&["/b"])));
+        assert!(!super::want_added(&v(&["/a"]), &[]));
+        assert!(super::want_added(&v(&["/a"]), &v(&["/a", "/c"])));
+    }
+
+    #[tokio::test]
+    async fn owed_marker_is_cleared_only_by_the_apply_that_saw_every_mark() {
+        let seen = super::mark_lists_owed().await;
+        assert!(super::lists_owed());
+        // Marked again (an allowlist change) while the apply ran.
+        let later = super::mark_lists_owed().await;
+        super::clear_lists_owed_if(seen).await;
+        assert!(super::lists_owed(), "a mark after the apply read its inputs stays");
+        super::clear_lists_owed_if(later).await;
+        assert!(!super::lists_owed());
+        // Never cleared by "no generation".
+        super::mark_lists_owed().await;
+        super::clear_lists_owed_if(0).await;
+        assert!(super::lists_owed());
+        let g = super::owed_generation();
+        super::clear_lists_owed_if(g).await;
+        assert!(!super::lists_owed());
+    }
+
+    use super::*;
+    use crate::services::ip_filters::GuardRefs;
+    use amira_miraserve::model::DenyList;
+
+    fn site() -> SiteModel {
+        let mut m = SiteModel::new("a.test", vec!["a.test".into()], SiteKind::Static { root: "/home/u/public_html/a.test".into(), spa_fallback: false });
+        m.rewrites = vec![amira_miraserve::RewriteRule::new("^/old$", amira_miraserve::RewriteAction::Redirect { target: "/new".into(), status: 301 })];
+        m
+    }
+
+    fn dl(name: &str, label: &str) -> DenyList {
+        DenyList { path: format!("/etc/miraserve/lists/{name}.list"), label: label.into() }
+    }
+
+    /// A hosted site names the shared lists and its own, and carries the
+    /// refusal rules in front of its own rewrite rules.
+    #[test]
+    fn a_hosted_site_gets_the_lists_and_the_rules_in_front() {
+        let mut refs = GuardRefs { every_site: vec![dl("feeds-1", "feeds"), dl("blocks-2", "blocks")], exempt: Some("/etc/miraserve/lists/exempt-3.list".into()), ..GuardRefs::default() };
+        refs.sites.insert("a.test".into(), vec![dl("site-4", "site")]);
+        let mut ua = amira_miraserve::RewriteRule::new("^/", amira_miraserve::RewriteAction::Deny { status: 403 });
+        ua.label = Some("bp-9".into());
+        refs.rules_every = vec![ua.clone()];
+        let mut m = site();
+        with_guard(&mut m, &refs, "a.test");
+        assert_eq!(m.deny_lists.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), vec!["feeds", "blocks", "site"]);
+        assert_eq!(m.rewrites.len(), 2);
+        assert_eq!(m.rewrites[0], ua, "the refusal comes first");
+        let mut other = site();
+        with_guard(&mut other, &refs, "b.test");
+        assert_eq!(other.deny_lists.len(), 2, "another site: only the shared lists");
+        // The record without lists is written as before (no key at all).
+        let p = PanelState::default();
+        let json = serde_json::to_string(&p).unwrap();
+        assert!(!json.contains("guard"), "{json}");
+    }
+
+    /// The AI Security Guard's denied paths: the file exactly, or a folder
+    /// and everything below it, in front of the site's own rules; labelled
+    /// only where MiraServe takes labels; unsafe paths never.
+    #[test]
+    fn guard_paths_become_refusal_rules() {
+        let paths = vec!["/.env".to_owned(), "/.git/".to_owned(), "/a b".to_owned(), "/.env".to_owned()];
+        let rules = guard_path_rules(&paths, true);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].pattern, "^/\\.env$");
+        assert_eq!(rules[1].pattern, "^/\\.git(/|$)");
+        assert!(rules.iter().all(|r| r.action == amira_miraserve::RewriteAction::Deny { status: 403 }));
+        assert_eq!(rules[0].label.as_deref(), Some("guard-1"));
+        assert!(guard_path_rules(&paths, false).iter().all(|r| r.label.is_none()));
+        let re = regex_lite::Regex::new(&rules[1].pattern).unwrap();
+        assert!(re.is_match("/.git") && re.is_match("/.git/config") && !re.is_match("/.gitignore"));
+        let mut m = site();
+        with_guard_paths(&mut m, &paths, true);
+        assert_eq!(m.rewrites.len(), 3);
+        assert_eq!(m.rewrites[2].pattern, "^/old$");
+        // The rendered site carries them (a deny rule needs no document root).
+        let text = render::render_site(&m, &PanelPaths::default()).unwrap();
+        assert!(text.contains("rule \"^/\\\\.env$\" deny=403 label=\"guard-1\""), "{text}");
     }
 }

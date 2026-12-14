@@ -74,6 +74,10 @@ async fn keys(db: &PgPool) -> Option<Keys> {
 }
 
 async fn recent_failures(db: &PgPool, client_ip: &str) -> i64 {
+    // No known address: the check is asked for (never "no failures").
+    if client_ip.trim().parse::<std::net::IpAddr>().is_err() {
+        return FAILURES_BEFORE_CHECK;
+    }
     sqlx::query_scalar::<_, i64>(RECENT_FAILURES_SQL)
         .bind(client_ip)
         .bind(WINDOW_MINUTES)
@@ -260,6 +264,16 @@ async fn put_keys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No known address: the check is asked for, without asking the
+    /// database (whose `inet` cast would refuse the text).
+    #[tokio::test]
+    async fn no_known_address_requires_the_check() {
+        let db = PgPool::connect_lazy("postgres://nobody@127.0.0.1:1/none").unwrap();
+        for unknown in ["unknown", "", "1.2.3.4, 5.6.7.8"] {
+            assert!(must_check(recent_failures(&db, unknown).await), "{unknown:?}");
+        }
+    }
     use axum::http::HeaderValue;
 
     #[test]

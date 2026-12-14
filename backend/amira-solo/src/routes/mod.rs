@@ -589,6 +589,8 @@ async fn web_server_info(
             let entries: Vec<String> = serde_json::from_value(info[key].take()).unwrap_or_default();
             info[key] = serde_json::json!(crate::services::webserver::entries_of_sites(&entries, &own));
         }
+        // The administrator's rules and allowlists are not a user's business.
+        info["rules_not_enforced"] = serde_json::json!([]);
     }
     Ok(axum::Json(info))
 }

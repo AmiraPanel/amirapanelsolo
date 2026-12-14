@@ -426,12 +426,14 @@ build_and_deploy() {
         if [[ -f "${RELEASE_DIR}/installer/upgrade.sh" ]]; then
             install -m 755 "${RELEASE_DIR}/installer/upgrade.sh" /usr/local/sbin/amira-solo-upgrade
         fi
-        # The library the installed upgrader's retry needs (upgrade.sh
+        # The libraries the installed upgrader's retry needs (upgrade.sh
         # UPGRADE_LIB_DIR).
-        if [[ -f "${RELEASE_DIR}/installer/lib/webmail.sh" ]]; then
+        local upgrade_lib
+        for upgrade_lib in webmail.sh mail_base.sh; do
+            [[ -f "${RELEASE_DIR}/installer/lib/${upgrade_lib}" ]] || continue
             install -d -o root -g root -m 0755 /usr/local/lib/amira-solo/upgrade-lib
-            install -o root -g root -m 0644 "${RELEASE_DIR}/installer/lib/webmail.sh" /usr/local/lib/amira-solo/upgrade-lib/webmail.sh
-        fi
+            install -o root -g root -m 0644 "${RELEASE_DIR}/installer/lib/${upgrade_lib}" "/usr/local/lib/amira-solo/upgrade-lib/${upgrade_lib}"
+        done
 
         # Deploy pre-built frontend
         log_step "Deploying frontend..."

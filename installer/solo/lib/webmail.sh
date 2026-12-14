@@ -258,7 +258,7 @@ webmail_sync_master_users() {
     fi
     hash="$(printf '%s\n' "$pw" | openssl passwd -6 -stdin)" || return 1
     [[ "$hash" == '$6$'* ]] || return 1
-    tmp="$(mktemp /etc/dovecot/.master-users.XXXXXX)"
+    tmp="$(mktemp "$(dirname "$WEBMAIL_MASTER_USERS_FILE")/.master-users.XXXXXX")"
     printf '%s\n' \
         "# Amira Webmail master user — managed by installer/solo/lib/webmail.sh; the password is solo.toml [webmail] master_password." \
         "${WEBMAIL_MASTER_USER}:{SHA512-CRYPT}${hash}::::::allow_real_nets=${WEBMAIL_MASTER_ALLOW_NETS}" > "$tmp"
@@ -317,14 +317,56 @@ _webmail_conf_put_block() {
     rm -f "$tmp"
 }
 
+# A refusal of the Dovecot step: warned here and, for upgrade.sh's panel
+# alert, kept in ${WEBMAIL_REFUSAL_FILE} when it names one.
+_webmail_refused() {
+    log_warn "$1"
+    [[ -n "${WEBMAIL_REFUSAL_FILE:-}" ]] && printf '%s\n' "$1" >> "$WEBMAIL_REFUSAL_FILE"
+    return 0
+}
+
+# _webmail_put_back_master <had> <copy>: the master user file as it was
+# before this run changed it: the copy back (checked; kept, and named, when
+# that fails), or — when there was none before — the new one removed.
+_webmail_put_back_master() {
+    local had="$1" prev="$2"
+    if [[ "$WEBMAIL_MASTER_CHANGED" == 1 ]]; then
+        if [[ "$had" == 1 ]]; then
+            if cp -a "$prev" "$WEBMAIL_MASTER_USERS_FILE" && cmp -s "$prev" "$WEBMAIL_MASTER_USERS_FILE"; then
+                rm -f -- "$prev"
+            else
+                log_warn "the previous ${WEBMAIL_MASTER_USERS_FILE} could not be put back: it is kept as ${prev}"
+            fi
+            return 0
+        fi
+        rm -f -- "$WEBMAIL_MASTER_USERS_FILE"
+    fi
+    rm -f -- "$prev"
+}
+
 # Master user file + both dovecot.conf blocks, checked with doveconf before
-# the file is replaced; then a reload when anything changed.
+# the file is replaced; the new dovecot.conf and Dovecot's reload are one
+# step: when the reload fails the previous dovecot.conf (and the previous
+# master user file, when this run changed it) are put back, so what is on
+# disk is what Dovecot runs. A changed master user file alone needs no
+# reload (Dovecot re-reads a passwd-file when it changes).
 webmail_ensure_dovecot() {
-    local pw="$1" conf="$WEBMAIL_DOVECOT_CONF" tmp blockfile changed=0
+    local pw="$1" conf="$WEBMAIL_DOVECOT_CONF" tmp blockfile conf_changed=0 backup="" mu_prev="" mu_had=0 out imap
     command -v dovecot >/dev/null 2>&1 || { log_warn "Dovecot not installed — webmail master user skipped"; return 0; }
-    [[ -f "$conf" ]] || { log_warn "${conf} not found — Dovecot not configured for webmail"; return 1; }
-    webmail_sync_master_users "$pw" || { log_warn "Could not write ${WEBMAIL_MASTER_USERS_FILE}"; return 1; }
-    [[ "$WEBMAIL_MASTER_CHANGED" == 1 ]] && changed=1
+    [[ -f "$conf" ]] || { _webmail_refused "${conf} not found — Dovecot not configured for webmail"; return 1; }
+    # The master user file as it was, for a put-back: when it exists and
+    # its copy cannot be made whole, nothing is changed (it is never removed
+    # for want of a copy).
+    if [[ -f "$WEBMAIL_MASTER_USERS_FILE" ]]; then
+        mu_had=1
+        mu_prev="$(mktemp "$(dirname "$WEBMAIL_MASTER_USERS_FILE")/.master-users.prev.XXXXXX" 2>/dev/null)" || mu_prev=""
+        if [[ -z "$mu_prev" ]] || ! cp -a "$WEBMAIL_MASTER_USERS_FILE" "$mu_prev" || ! cmp -s "$WEBMAIL_MASTER_USERS_FILE" "$mu_prev"; then
+            rm -f -- "$mu_prev"
+            _webmail_refused "a copy of ${WEBMAIL_MASTER_USERS_FILE} could not be made (a full disk?) — nothing changed"
+            return 1
+        fi
+    fi
+    webmail_sync_master_users "$pw" || { rm -f -- "$mu_prev"; _webmail_refused "Could not write ${WEBMAIL_MASTER_USERS_FILE}"; return 1; }
 
     tmp="$(mktemp "${conf}.XXXXXX")"
     cat "$conf" > "$tmp"
@@ -340,25 +382,51 @@ webmail_ensure_dovecot() {
         chmod --reference="$conf" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
         chown --reference="$conf" "$tmp" 2>/dev/null || true
         if ! doveconf -n -c "$tmp" >/dev/null 2>&1; then
-            log_warn "Dovecot rejects the webmail settings — ${conf} left unchanged:"
-            doveconf -n -c "$tmp" 2>&1 | tail -3 >&2 || true
-            rm -f "$tmp"
+            _webmail_refused "Dovecot rejects the webmail settings — ${conf} left unchanged: $(doveconf -n -c "$tmp" 2>&1 | tail -1 | cut -c1-200 || true)"
+            rm -f "$tmp" "$mu_prev"
             return 1
         fi
-        if [[ " $(doveconf -c "$tmp" -f protocol=imap -h mail_plugins 2>/dev/null) " != *" imap_quota "* ]] \
-            || [[ " $(doveconf -c "$tmp" -f protocol=lmtp -h mail_plugins 2>/dev/null) " != *" quota "* ]]; then
-            log_warn "mail_plugins would lose quota/imap_quota (a later mail_plugins line in ${conf}?) — left unchanged"
-            rm -f "$tmp"
+        # IMAP needs quota AND imap_quota (imap_quota alone: every IMAP
+        # login fails with "Plugin quota must be loaded also"); delivery
+        # needs quota.
+        imap=" $(doveconf -c "$tmp" -f protocol=imap -h mail_plugins 2>/dev/null || true) "
+        if [[ "$imap" != *" imap_quota "* || "$imap" != *" quota "* ]] \
+            || [[ " $(doveconf -c "$tmp" -f protocol=lmtp -h mail_plugins 2>/dev/null || true) " != *" quota "* ]]; then
+            _webmail_refused "With the webmail settings, ${conf} would not load the quota plugins (quota and imap_quota for IMAP, quota for delivery): the file lacks the base's 'mail_plugins = \$mail_plugins quota', or a later mail_plugins line or a protocol block of the owner's overrides it — left unchanged"
+            rm -f "$tmp" "$mu_prev"
             return 1
         fi
-        cp -a "$conf" "${conf}.bak.$(date +%Y%m%d%H%M%S)"
-        mv -f "$tmp" "$conf"
-        changed=1
-        log_success "Dovecot: webmail master user, trusted login source ${WEBMAIL_LOGIN_SOURCE}, ManageSieve on loopback (${conf})"
+        # (A name of its own: the mail base step's backup is another file.)
+        backup="${conf}.bak.webmail.$(date +%Y%m%d%H%M%S)"
+        if ! cp -a "$conf" "$backup" || ! cmp -s "$conf" "$backup"; then
+            rm -f -- "$tmp" "$backup"
+            _webmail_refused "the backup of ${conf} could not be written (${backup}; a full disk?) — ${conf} left unchanged"
+            _webmail_put_back_master "$mu_had" "$mu_prev"
+            return 1
+        fi
+        if ! mv -f "$tmp" "$conf"; then
+            rm -f -- "$tmp"
+            _webmail_refused "the new ${conf} could not be put in place — it is as it was"
+            _webmail_put_back_master "$mu_had" "$mu_prev"
+            return 1
+        fi
+        conf_changed=1
     fi
-    if [[ "$changed" == 1 ]] && systemctl is-active --quiet dovecot; then
+    if [[ "$conf_changed" == 1 ]] && systemctl is-active --quiet dovecot; then
         # A reload re-reads the listeners too (ManageSieve).
-        systemctl reload dovecot || { log_warn "Dovecot reload failed — run: systemctl reload dovecot"; return 1; }
+        if ! out="$(systemctl reload dovecot 2>&1)"; then
+            if cp -a "$backup" "$conf" && cmp -s "$backup" "$conf"; then
+                _webmail_put_back_master "$mu_had" "$mu_prev"
+                _webmail_refused "Dovecot could not reload: ${out:-systemctl reload dovecot failed} — the previous dovecot.conf was put back"
+            else
+                _webmail_refused "Dovecot could not reload: ${out:-systemctl reload dovecot failed} — and the previous dovecot.conf could NOT be put back: copy ${backup} over ${conf} by hand${mu_prev:+ (the previous master user file is kept as ${mu_prev})}"
+            fi
+            return 1
+        fi
+    fi
+    rm -f -- "$mu_prev"
+    if [[ "$conf_changed" == 1 ]]; then
+        log_success "Dovecot: webmail master user, trusted login source ${WEBMAIL_LOGIN_SOURCE}, ManageSieve on loopback (${conf})"
     fi
 }
 

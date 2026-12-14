@@ -599,12 +599,54 @@ pub async fn request_certificate_replacing(
     if let Some(bad) = names.iter().find(|n| !is_valid_acme_dns_name(n)) {
         return Err(AppError::Validation(format!("'{bad}' is not a name a certificate can be requested for")));
     }
-    if crate::services::webserver::miraserve::add_acme_hosts(&names).await? {
-        crate::services::nginx::reload_nginx().await?;
-    }
+    hosts_for_order(&LiveHosts, &names).await?;
     let result = request_certificate_inner(domain, ssl_config, replaces, guard).await;
-    let _ = crate::services::webserver::miraserve::remove_acme_hosts(&names).await;
+    LiveHosts.remove(&names).await;
     result
+}
+
+/// The steps that put an order's names into MiraServe's host list
+/// ([`hosts_for_order`]); the live ones and a test's own.
+trait OrderHosts {
+    /// MiraServe could not be asked what it supports: refused.
+    fn hold(&self) -> Result<(), AppError>;
+    /// Added (`true`: the list changed).
+    async fn add(&self, names: &[String]) -> Result<bool, AppError>;
+    async fn reload(&self) -> Result<(), AppError>;
+    async fn remove(&self, names: &[String]);
+}
+
+struct LiveHosts;
+
+impl OrderHosts for LiveHosts {
+    fn hold(&self) -> Result<(), AppError> {
+        crate::services::webserver::refuse_while_probe_failed()
+    }
+    async fn add(&self, names: &[String]) -> Result<bool, AppError> {
+        crate::services::webserver::miraserve::add_acme_hosts(names).await
+    }
+    async fn reload(&self) -> Result<(), AppError> {
+        crate::services::nginx::reload_nginx().await
+    }
+    async fn remove(&self, names: &[String]) {
+        let _ = crate::services::webserver::miraserve::remove_acme_hosts(names).await;
+    }
+}
+
+/// The order's names into MiraServe's host list, served before the order.
+/// While MiraServe could not be asked what it supports, refused before the
+/// list is touched (nothing would be written; the caller tries again). A
+/// reload that fails takes the names out again: none stays behind to skip
+/// the next attempt's reload.
+async fn hosts_for_order(steps: &impl OrderHosts, names: &[String]) -> Result<(), AppError> {
+    steps.hold()?;
+    if steps.add(names).await? {
+        if let Err(e) = steps.reload().await {
+            steps.remove(names).await;
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 async fn request_certificate_inner(
@@ -742,9 +784,13 @@ async fn request_certificate_inner(
 
             let mut reachable = false;
             for attempt in 1..=15 {
-                match client
-                    .get(&check_url)
-                    .header("Host", &authorization_domain)
+                let mut req = client.get(&check_url).header("Host", &authorization_domain);
+            // (The probe address as the visitor only where the one gate
+            // says so: services::ip_filters::loopback_probe_header.)
+            if let Some((k, v)) = crate::services::ip_filters::loopback_probe_header() {
+                req = req.header(k, v);
+            }
+            match req
                     .send()
                     .await
                 {
@@ -1507,5 +1553,72 @@ mod acme_token_tests {
             assert!(!put(token, bad.as_bytes()), "{bad}");
         }
         assert!(!put("../x", good.as_bytes()));
+    }
+}
+
+#[cfg(test)]
+mod order_host_tests {
+    use super::{hosts_for_order, OrderHosts};
+    use crate::error::AppError;
+    use std::sync::Mutex;
+
+    /// Records the steps; `held`: the probe failed; `reload_fails`.
+    struct Fake {
+        held: bool,
+        reload_fails: bool,
+        steps: Mutex<Vec<&'static str>>,
+        listed: Mutex<bool>,
+    }
+
+    impl Fake {
+        fn new(held: bool, reload_fails: bool) -> Self {
+            Self { held, reload_fails, steps: Mutex::new(Vec::new()), listed: Mutex::new(false) }
+        }
+        fn steps(&self) -> Vec<&'static str> {
+            self.steps.lock().unwrap().clone()
+        }
+    }
+
+    impl OrderHosts for Fake {
+        fn hold(&self) -> Result<(), AppError> {
+            self.steps.lock().unwrap().push("hold");
+            if self.held { Err(AppError::Unavailable("probe".into())) } else { Ok(()) }
+        }
+        async fn add(&self, _names: &[String]) -> Result<bool, AppError> {
+            self.steps.lock().unwrap().push("add");
+            *self.listed.lock().unwrap() = true;
+            Ok(true)
+        }
+        async fn reload(&self) -> Result<(), AppError> {
+            self.steps.lock().unwrap().push("reload");
+            if self.reload_fails { Err(AppError::SystemCommand("reload".into())) } else { Ok(()) }
+        }
+        async fn remove(&self, _names: &[String]) {
+            self.steps.lock().unwrap().push("remove");
+            *self.listed.lock().unwrap() = false;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_refuses_before_the_list_is_touched() {
+        let f = Fake::new(true, false);
+        assert!(hosts_for_order(&f, &["mail.example.com".into()]).await.is_err());
+        assert_eq!(f.steps(), vec!["hold"], "no name added, no reload, no order");
+        assert!(!*f.listed.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_takes_the_names_out_again() {
+        let f = Fake::new(false, true);
+        assert!(hosts_for_order(&f, &["mail.example.com".into()]).await.is_err());
+        assert_eq!(f.steps(), vec!["hold", "add", "reload", "remove"]);
+        assert!(!*f.listed.lock().unwrap(), "no name stays behind");
+    }
+
+    #[tokio::test]
+    async fn a_working_reload_keeps_the_names_for_the_order() {
+        let f = Fake::new(false, false);
+        assert!(hosts_for_order(&f, &["mail.example.com".into()]).await.is_ok());
+        assert_eq!(f.steps(), vec!["hold", "add", "reload"]);
     }
 }

@@ -154,14 +154,158 @@ pub async fn ensure_domain(paths: &PathsConfig, domain: &str) -> Result<(), AppE
 /// error is returned (the website snippets stay; they are valid with either
 /// version).
 pub async fn apply(db: &PgPool, paths: &PathsConfig) -> Result<ApplyOutcome, AppError> {
-    // MiraServe (experimental): the blocklist becomes `access` deny lines of
-    // every hosted site; bot rules stay Nginx-only.
-    if crate::services::webserver::is_miraserve() && crate::services::webserver::miraserve::uses().access {
+    begin().await?.apply(db, paths).await
+}
+
+/// One change of the IP blocklists or Bot Protection rows at a time, from
+/// the change through its apply to its compensation (MiraServe: a change it
+/// does not take is taken back while nobody else can apply in between, so
+/// no apply ever activates a row that is then removed again). Every writer
+/// of those rows and every apply holds it. Not reentrant: call
+/// [`Tx::apply`] (never [`apply`]) while holding one.
+static TX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A held change of the IP blocklists / Bot Protection rows ([`TX`]).
+pub struct Tx {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+    // Released after the change lock (fields drop in order).
+    _maintenance: crate::services::maintenance::Held,
+}
+
+/// Take the change lock ([`TX`]), after the maintenance lock's share: a
+/// change of these rows is a change like any other, so while a web server
+/// switch runs it is refused (423) BEFORE a row is touched — never a row
+/// deleted whose apply is then refused (a background expiry tries again at
+/// its next pass).
+pub async fn begin() -> Result<Tx, AppError> {
+    let maintenance = crate::services::maintenance::shared().await?;
+    Ok(Tx { _held: TX.lock().await, _maintenance: maintenance })
+}
+
+impl Tx {
+    /// [`apply`] under this change.
+    pub async fn apply(&self, db: &PgPool, paths: &PathsConfig) -> Result<ApplyOutcome, AppError> {
+        apply_inner(db, paths, &[]).await
+    }
+
+    /// [`Tx::apply`] of a change that added or changed the rules
+    /// `candidates`: on MiraServe it is refused (nothing applied, the caller
+    /// takes the change back) when one of them, or a rule that was enforced
+    /// without the change, cannot be enforced (services::ip_filters).
+    pub async fn apply_checked(&self, db: &PgPool, paths: &PathsConfig, candidates: &[i64]) -> Result<ApplyOutcome, AppError> {
+        apply_inner(db, paths, candidates).await
+    }
+
+    /// [`Tx::apply`] after rows were committed that cannot be taken back
+    /// (a removal, a refresh). On Nginx an error is an error, as before. On
+    /// MiraServe a failed apply is owed (retried every minute) and its
+    /// reason returned as `Ok(Some(why))`, never "done".
+    pub async fn apply_committed(&self, db: &PgPool, paths: &PathsConfig) -> Result<Option<String>, AppError> {
+        if !crate::services::webserver::is_miraserve() {
+            return self.apply(db, paths).await.map(|_| None);
+        }
+        // Not known whether MiraServe takes the lists (its probe failed):
+        // the removal is owed, and the minute task asks again.
+        if lists_unknown() {
+            crate::services::webserver::miraserve::mark_lists_owed().await;
+            return Ok(Some(PROBE_PENDING.to_owned()));
+        }
+        match self.apply(db, paths).await {
+            Ok(_) => Ok(None),
+            Err(e) => {
+                tracing::warn!(error = %e, "MiraServe address lists not applied after a committed change; owed");
+                Ok(Some(e.to_string()))
+            }
+        }
+    }
+}
+
+/// What a change answers while MiraServe could not be asked what it supports.
+pub const PROBE_PENDING: &str = "MiraServe could not be asked what it supports (is the temporary folder full?); the web server applies this when it answers (tried every minute)";
+
+/// MiraServe is the web server and whether it takes address lists is not
+/// known now (its probe failed; [`miraserve::lists_unknown`]).
+///
+/// [`miraserve::lists_unknown`]: crate::services::webserver::miraserve::lists_unknown
+fn lists_unknown() -> bool {
+    // Whatever `deny_lists` says: a configuration built from the defaults
+    // that stand in for an unanswered probe is never written (also the kill
+    // switch's retirement waits for the answer).
+    crate::services::webserver::is_miraserve() && crate::services::webserver::miraserve::features_unknown()
+}
+
+async fn apply_inner(db: &PgPool, paths: &PathsConfig, candidates: &[i64]) -> Result<ApplyOutcome, AppError> {
+    // A change of what a web server enforces: the maintenance lock, shared
+    // (as every change). While a web server switch runs this refuses (423)
+    // before anything is written — the caller takes its row back or keeps
+    // the apply owed — so no change made meanwhile is reported as enforced
+    // by a configuration nobody runs. The switch's own conversion holds no
+    // share (it runs under the switch's lock).
+    let _maintenance = crate::services::maintenance::shared().await?;
+    use crate::services::webserver::miraserve;
+    // Not known whether MiraServe takes the lists (its probe failed):
+    // never read as "not supported". A committed change is owed (the
+    // minute task asks again); this apply is refused for now.
+    if lists_unknown() {
+        if candidates.is_empty() {
+            miraserve::mark_lists_owed().await;
+        }
+        return Err(AppError::Unavailable(PROBE_PENDING.to_owned()));
+    }
+    // MiraServe 0.1.11+ (`deny-list`): address lists and labelled refusal
+    // rules of every hosted site, from the same rows (services::ip_filters).
+    if crate::services::webserver::is_miraserve() && crate::services::ip_filters::lists_available() {
         let _guard = APPLY_LOCK.lock().await;
+        // Owed until MiraServe runs the lists of these rows. A change
+        // already committed (no candidates: a removal, a refresh, the
+        // minute task) is owed from here, whatever fails below; a change
+        // still to be checked is owed once set_guard writes it (a refused
+        // candidate is taken back by its caller and owes nothing). The
+        // generation is read before the inputs: a mark that comes in while
+        // this apply runs is never cleared by it.
+        let seen = if candidates.is_empty() { miraserve::mark_lists_owed().await } else { miraserve::owed_generation() };
+        let a = crate::services::ip_filters::apply(db, candidates, seen).await?;
+        let domains: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM domains").fetch_one(db).await.unwrap_or(0);
+        return Ok(ApplyOutcome {
+            rules: a.rules + usize::from(a.blocks > 0) + a.site_lists,
+            skipped_rules: a.skipped_rules,
+            blocklist_entries: a.feeds,
+            domains: usize::try_from(domains).unwrap_or(0),
+            changed: true,
+        });
+    }
+    // The kill switch, or a MiraServe with neither lists nor access lines:
+    // nothing may be enforced. What MiraServe still enforces from before is
+    // retired — owed until a configuration without it runs (a removal
+    // reports it pending until then). A new rule is refused (422): nothing
+    // half.
+    let switched_off = crate::services::webserver::is_miraserve() && miraserve::lists_switched_off();
+    if switched_off || (crate::services::webserver::is_miraserve() && !miraserve::uses().access) {
+        let _guard = APPLY_LOCK.lock().await;
+        let was_owed = miraserve::lists_owed();
+        let seen = miraserve::mark_lists_owed().await;
+        miraserve::retire_guard(true, was_owed).await?;
+        miraserve::clear_owed(seen).await;
+        if !candidates.is_empty() {
+            return Err(crate::services::webserver::unsupported("ip_rules"));
+        }
+        return Ok(ApplyOutcome::default());
+    }
+    // An older MiraServe (no `deny-list`): the blocklist becomes `access`
+    // deny lines of every hosted site; Bot Protection rules are refused.
+    // Owed like the lists until MiraServe runs it (the minute task retries).
+    if crate::services::webserver::is_miraserve() && miraserve::uses().access {
+        let _guard = APPLY_LOCK.lock().await;
+        let seen = miraserve::mark_lists_owed().await;
         let cidrs = ipdb::merged_cidrs(db).await?;
         let entries = cidrs.len();
-        crate::services::webserver::miraserve::set_blocklist(cidrs).await?;
-        nginx::reload_nginx().await?;
+        miraserve::set_blocklist(cidrs).await?;
+        let o = miraserve::reload_with_outcome().await?;
+        // (The switch's conversion only writes the file: staged is its success.)
+        if !o.activated && !miraserve::write_only() {
+            return Err(AppError::SystemCommand("the web server's reload is deferred (an upgrade is running): the IP block list is applied once it is over".to_owned()));
+        }
+        miraserve::clear_owed(seen).await;
         let domains: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM domains").fetch_one(db).await.unwrap_or(0);
         return Ok(ApplyOutcome { rules: 0, skipped_rules: 0, blocklist_entries: entries, domains: usize::try_from(domains).unwrap_or(0), changed: true });
     }
@@ -253,15 +397,243 @@ pub async fn apply(db: &PgPool, paths: &PathsConfig) -> Result<ApplyOutcome, App
     Ok(outcome)
 }
 
-/// [`apply`] in the background, logging instead of failing (boot, updater).
-pub async fn apply_or_log(db: &PgPool, paths: &PathsConfig) {
-    // On MiraServe the IP block lists are applied when it enforces them
-    // (0.1.0+). Bot rules stay Nginx-only.
-    if crate::services::webserver::is_miraserve() && !crate::services::webserver::miraserve::uses().access {
+/// Whether IP blocklists (`ip_rules`) or Bot Protection rules
+/// (`bot_protection`) can be changed with this web server: always on Nginx;
+/// on MiraServe only with address lists ([`ip_filters::lists_available`]),
+/// else the 422 every unsupported feature answers — before anything is
+/// saved.
+///
+/// [`ip_filters::lists_available`]: crate::services::ip_filters::lists_available
+pub fn require_rules(key: &str) -> Result<(), AppError> {
+    if !crate::services::webserver::is_miraserve() || crate::services::ip_filters::lists_available() {
+        return Ok(());
+    }
+    // Not "not supported": MiraServe could not be asked (try again). (The
+    // probe just ran in `lists_available`: not asked a second time.)
+    if crate::services::webserver::miraserve::lists_unknown_seen() {
+        return Err(AppError::Unavailable(PROBE_PENDING.to_owned()));
+    }
+    Err(crate::services::webserver::unsupported(key))
+}
+
+/// An input of MiraServe's exempt list changed (the admin IP allowlist,
+/// Auto-protect's allowlist): the lists are applied again within a minute
+/// (the upkeep task). Nothing on Nginx, which reads them at its own apply.
+pub async fn exempt_inputs_changed() {
+    if crate::services::webserver::is_miraserve() && (crate::services::ip_filters::lists_available() || lists_unknown()) {
+        crate::services::webserver::miraserve::mark_lists_owed().await;
+    }
+}
+
+/// A website was created or deleted (an alias carries its parent's
+/// per-site rules; a deleted site's rules are gone): the guard is rebuilt
+/// from the database. On MiraServe the apply is owed first (the minute
+/// task finishes it if this one fails); it runs in the background.
+pub async fn sites_changed(db: &PgPool, paths: &PathsConfig) {
+    if lists_unknown() || crate::services::ip_filters::lists_available() {
+        crate::services::webserver::miraserve::mark_lists_owed().await;
+    }
+    let (db, paths) = (db.clone(), paths.clone());
+    tokio::spawn(async move {
+        apply_or_log(&db, &paths).await;
+    });
+}
+
+/// What a removal answers while MiraServe still enforces the removed rows:
+/// the row is gone, the lists follow at the next successful apply.
+pub const REMOVAL_PENDING: &str = "Removed; MiraServe still refuses it until its address lists are applied again (tried every minute)";
+
+/// A blocklist refreshed by [`refresh_feed`].
+#[derive(Debug, Clone)]
+pub struct FeedRefreshed {
+    pub entries: i32,
+    pub skipped: usize,
+    /// MiraServe has not applied the new entries yet (owed; why).
+    pub pending: Option<String>,
+}
+
+/// Why [`refresh_feed`] stored nothing.
+#[derive(Debug)]
+pub enum FeedError {
+    /// MiraServe could never enforce the active lists with the new entries
+    /// (more than its lists take): nothing was stored, the previous entries
+    /// stay in force. The message names the blocklist.
+    Refused(String),
+    /// The download, the database or the lock failed (try again).
+    Failed(AppError),
+    /// MiraServe could not be asked what it supports: the active list keeps
+    /// its entries, the refresh is made when it answers.
+    Deferred(String),
+}
+
+/// The `panel_settings` key that holds when blocklist `id`'s last refresh
+/// was refused: the updater waits its interval before downloading it again.
+#[must_use]
+pub fn refused_key(id: i64) -> String {
+    format!("ip_blocklist_refused:{id}")
+}
+
+/// Blocklist `id`'s refresh was refused now ([`refused_key`]).
+pub async fn note_feed_refused(db: &PgPool, id: i64) {
+    let _ = sqlx::query(
+        "INSERT INTO panel_settings (key, value, category) VALUES ($1, $2, 'security') \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+    )
+    .bind(refused_key(id))
+    .bind(chrono::Utc::now().to_rfc3339())
+    .execute(db)
+    .await;
+}
+
+/// Download blocklist `id` and replace its entries — only once the new set
+/// is known to be enforceable: under the change lock ([`begin`]) the
+/// prospective set is checked (MiraServe with address lists:
+/// [`crate::services::ip_filters::feed_refusal`]), the entries are stored
+/// and applied. A set too large for MiraServe stores nothing (the previous
+/// entries stay) and answers [`FeedError::Refused`]; no active blocklist
+/// ever makes every later apply fail. The download runs before the lock.
+pub async fn refresh_feed(db: &PgPool, paths: &PathsConfig, id: i64) -> Result<FeedRefreshed, FeedError> {
+    // Not known whether MiraServe takes the lists: an active list is not even
+    // downloaded (asked again under the lock below).
+    if lists_unknown() {
+        let row: Option<(String, bool)> = sqlx::query_as("SELECT name, is_active FROM ip_blocklists WHERE id = $1").bind(id).fetch_optional(db).await.map_err(|e| FeedError::Failed(e.into()))?;
+        if let Some((name, true)) = row {
+            return Err(FeedError::Deferred(format!("The IP blocklist '{name}' keeps its entries for now: {PROBE_PENDING}")));
+        }
+    }
+    let downloaded = ipdb::download_feed(db, id).await.map_err(FeedError::Failed)?;
+    let tx = begin().await.map_err(FeedError::Failed)?;
+    let active: bool = sqlx::query_scalar("SELECT is_active FROM ip_blocklists WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| FeedError::Failed(e.into()))?
+        .ok_or(FeedError::Failed(AppError::NotFound))?;
+    // Not known whether (and how much) MiraServe takes: an active list keeps
+    // its entries until it answers — a set that could not be checked is
+    // never stored.
+    if active && lists_unknown() {
+        return Err(FeedError::Deferred(format!("The IP blocklist '{}' keeps its entries for now: {PROBE_PENDING}", downloaded.name)));
+    }
+    if active {
+        let cidrs: Vec<String> = downloaded.parsed.entries.iter().map(|(c, _)| c.clone()).collect();
+        if let Some(why) = crate::services::ip_filters::feed_refusal(db, id, Some(&cidrs)).await.map_err(FeedError::Failed)? {
+            return Err(FeedError::Refused(format!(
+                "The IP blocklist '{}' was not updated: with its new entries MiraServe could not enforce the active blocklists ({why}). Its previous entries stay in force; switch off or shorten a blocklist",
+                downloaded.name
+            )));
+        }
+    }
+    let outcome = ipdb::store_entries(db, id, &downloaded.name, downloaded.parsed).await.map_err(FeedError::Failed)?;
+    let _ = sqlx::query("DELETE FROM panel_settings WHERE key = $1").bind(refused_key(id)).execute(db).await;
+    let pending = tx.apply_committed(db, paths).await.map_err(FeedError::Failed)?;
+    Ok(FeedRefreshed { entries: outcome.entries, skipped: outcome.skipped, pending })
+}
+
+/// An alert about blocklist `id`, unless one about it was raised in the
+/// last day (a refresh refused again, whatever the numbers say now).
+pub async fn feed_alert(db: &PgPool, id: i64, message: &str) {
+    let recent: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM alerts WHERE alert_type = 'ip_blocklist' AND metadata->>'blocklist_id' = $1 AND created_at > NOW() - INTERVAL '1 day')")
+        .bind(id.to_string())
+        .fetch_one(db)
+        .await
+        .unwrap_or(false);
+    if recent {
         return;
     }
+    let _ = sqlx::query("INSERT INTO alerts (alert_type, severity, message, metadata) VALUES ('ip_blocklist', 'warning', $1, $2)")
+        .bind(message)
+        .bind(serde_json::json!({ "blocklist_id": id }))
+        .execute(db)
+        .await;
+}
+
+/// [`apply`] in the background, logging instead of failing (boot, updater).
+/// After an apply that failed: when the stored blocklists are more than
+/// MiraServe takes, one alert a day that names them (nothing else would say
+/// why the lists are not applied).
+async fn alert_if_oversized(db: &PgPool) {
+    // Raised today already: neither the lists read again nor logged again
+    // (the upkeep asks every minute).
+    let recent: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM alerts WHERE alert_type = 'ip_blocklist_size' AND created_at > NOW() - INTERVAL '1 day')")
+        .fetch_one(db)
+        .await
+        .unwrap_or(true);
+    if recent {
+        return;
+    }
+    let Ok(Some(msg)) = crate::services::ip_filters::stored_size_refusal(db).await else { return };
+    tracing::warn!("{msg}");
+    let _ = sqlx::query("INSERT INTO alerts (alert_type, severity, message, metadata) VALUES ('ip_blocklist_size', 'warning', $1, '{}'::jsonb)").bind(&msg).execute(db).await;
+}
+
+pub async fn apply_or_log(db: &PgPool, paths: &PathsConfig) {
+    // Not known (the probe failed): owed, the minute task asks again.
+    if lists_unknown() {
+        crate::services::webserver::miraserve::mark_lists_owed().await;
+        tracing::warn!("MiraServe could not be asked what it supports: the IP block lists and Bot Protection rules are applied when it answers");
+        return;
+    }
+    // On MiraServe every failure is owed, also one refused before the
+    // apply started (a web server switch running: 423); the minute task
+    // applies again. (With the kill switch the apply retires what MiraServe
+    // still enforces.)
     if let Err(e) = apply(db, paths).await {
         tracing::warn!(error = %e, "web guard (bot protection / IP blocklist) not applied");
+        if crate::services::webserver::is_miraserve() {
+            crate::services::webserver::miraserve::mark_lists_owed().await;
+            alert_if_oversized(db).await;
+        }
+    }
+}
+
+/// The panel's first apply (the blocklist updater's first pass): `false`
+/// when a web server switch refused it (423) — the panel starts while the
+/// switch still holds its lock — so the caller asks again shortly.
+pub async fn apply_at_start(db: &PgPool, paths: &PathsConfig) -> bool {
+    if lists_unknown() {
+        crate::services::webserver::miraserve::mark_lists_owed().await;
+        tracing::warn!("MiraServe could not be asked what it supports: the IP block lists and Bot Protection rules are applied when it answers");
+        return true;
+    }
+    match apply(db, paths).await {
+        Ok(_) => true,
+        Err(AppError::Locked(why)) => {
+            tracing::info!(reason = %why, "web guard: a web server switch is running; applied again in a minute");
+            false
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "web guard (bot protection / IP blocklist) not applied");
+            if crate::services::webserver::is_miraserve() {
+                crate::services::webserver::miraserve::mark_lists_owed().await;
+                alert_if_oversized(db).await;
+            }
+            true
+        }
+    }
+}
+
+/// MiraServe with address lists: every minute, apply again when an apply is
+/// owed (MiraServe refused one, or it was deferred) or a block has expired
+/// since the last one (an AI Guard block, a linked server's indicator,
+/// Auto-protect). Runs on Community and Full; nothing on Nginx.
+pub async fn run_miraserve_upkeep(db: PgPool, paths: PathsConfig) {
+    tokio::time::sleep(std::time::Duration::from_secs(45)).await;
+    loop {
+        // (An older MiraServe, `access` lines: an owed apply too.)
+        // (Owed while the probe failed: the apply asks MiraServe again.)
+        if crate::services::webserver::is_miraserve()
+            && (crate::services::webserver::miraserve::lists_owed() || (crate::services::ip_filters::lists_available() && crate::services::ip_filters::expiry_due()))
+        {
+            match apply(&db, &paths).await {
+                Ok(o) => tracing::info!(rules = o.rules, blocklist_entries = o.blocklist_entries, "MiraServe address lists applied (owed or expired)"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "MiraServe address lists: the owed apply failed; tried again in a minute");
+                    alert_if_oversized(&db).await;
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
 }
 

@@ -73,10 +73,12 @@ pub fn start_argv(target: WebServer) -> [&'static str; 4] {
 
 /// `nginx` or `miraserve` (case and spaces ignored); anything else is refused.
 pub fn parse_target(s: &str) -> Result<WebServer, AppError> {
-    match s.trim().to_ascii_lowercase().as_str() {
+    // Exactly one of the two words: nothing padded, no other spelling (the
+    // switch is not something to start on a near miss).
+    match s {
         "nginx" => Ok(WebServer::Nginx),
         "miraserve" => Ok(WebServer::MiraServe),
-        other => Err(AppError::Validation(format!("unknown web server '{other}' (use nginx or miraserve)"))),
+        other => Err(AppError::Validation(format!("unknown web server '{}' (use exactly nginx or miraserve)", other.chars().take(40).collect::<String>()))),
     }
 }
 
@@ -237,6 +239,12 @@ pub fn last_log() -> (Vec<String>, bool) {
 
 /// Whether the switch job's unit is running (asked of systemd; no root needed).
 pub async fn job_active() -> bool {
+    // A transient unit has its file only while it exists: without it the
+    // unit runs no switch, and asking systemd about it would only make it
+    // log "Failed to open /run/systemd/transient/…" on every poll.
+    if !std::path::Path::new(&format!("/run/systemd/transient/{JOB_UNIT}")).exists() {
+        return false;
+    }
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         tokio::process::Command::new("systemctl").args(["is-active", JOB_UNIT]).output(),
@@ -288,6 +296,36 @@ async fn miraserve_version() -> Option<(u32, u32, u32, bool)> {
     .ok()?
     .ok()?;
     parse_miraserve_version(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or(""))
+}
+
+/// `nginx -v` (on standard error): `1.24.0 (Ubuntu)`.
+async fn nginx_version_text() -> Option<String> {
+    let o = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::process::Command::new("nginx").arg("-v").stdin(std::process::Stdio::null()).output()).await.ok()?.ok()?;
+    let t = String::from_utf8_lossy(&o.stderr);
+    let v = t.lines().next()?.trim().strip_prefix("nginx version: nginx/")?;
+    Some(v.chars().take(60).collect())
+}
+
+/// `miraserve version`, its first line without the name: `0.1.13`.
+async fn miraserve_version_text() -> Option<String> {
+    let o = tokio::time::timeout(std::time::Duration::from_secs(5), tokio::process::Command::new(MIRASERVE_BIN).arg("version").stdin(std::process::Stdio::null()).output()).await.ok()?.ok()?;
+    let t = String::from_utf8_lossy(&o.stdout);
+    let v = t.lines().next()?.trim().strip_prefix("miraserve ")?;
+    Some(v.chars().take(60).collect())
+}
+
+/// Address lists on the installed MiraServe: `(enforced, switched_off)` —
+/// the binary names `deny-list` on its `features:` line and `[web.miraserve]
+/// deny_lists` is on; `switched_off`: the binary has them, the kill switch
+/// turned them off (then IP block lists are not enforced at all).
+pub async fn miraserve_lists(deny_lists: bool) -> (bool, bool) {
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::process::Command::new(MIRASERVE_BIN).arg("version").stdin(std::process::Stdio::null()).output(),
+    )
+    .await;
+    let has = matches!(&out, Ok(Ok(o)) if o.status.success() && amira_miraserve::features::features_line_has(&String::from_utf8_lossy(&o.stdout), "deny-list"));
+    (has && deny_lists, has && !deny_lists)
 }
 
 /// One thing a switch to the target would affect.
@@ -359,6 +397,8 @@ pub async fn pre_check(state: &AppState, target: WebServer, (guards, plain_http)
         Vec::new()
     };
     let mut items = Vec::new();
+    // Items made outside `add` (the address-list check), added at the end.
+    let mut extra: Vec<PreCheckItem> = Vec::new();
     let mut add = |key: &'static str, title: &str, blocks: bool, res: Result<Vec<String>, sqlx::Error>| {
         if let Some(item) = pre_check_item(key, title, blocks, res) {
             items.push(item);
@@ -372,10 +412,21 @@ pub async fn pre_check(state: &AppState, target: WebServer, (guards, plain_http)
                 "SELECT d.domain || ': ' || CASE WHEN trim(both '/' from p.directory_path) = '' THEN 'the whole site' ELSE 'folder /' || trim(both '/' from p.directory_path) END FROM directory_privacy p JOIN domains d ON d.id = p.domain_id WHERE p.is_active ORDER BY 1"
             };
             add("directory_privacy", "Password-protected folders (they would become public)", true, lines(db, folders).await);
-            if !guards {
+            // Address lists (0.1.11+): the block lists and the rules MiraServe
+            // can express are carried over; only the others are listed.
+            let (lists, switched_off) = miraserve_lists(state.config.web.miraserve.deny_lists).await;
+            if !lists && (!guards || switched_off) {
                 add("ip_rules", "IP block lists", true, lines(db, "SELECT name FROM ip_blocklists WHERE is_active ORDER BY 1").await);
             }
-            add("bot_protection", "Bot protection rules", true, lines(db, "SELECT name FROM bot_protection_rules WHERE is_active ORDER BY 1").await);
+            if lists {
+                match crate::services::ip_filters::not_carried_lines(db).await {
+                    Ok(l) if l.is_empty() => {}
+                    Ok(l) => extra.push(PreCheckItem { key: "bot_protection", title: "Bot protection rules MiraServe cannot enforce".to_owned(), uses: l, blocks: true }),
+                    Err(e) => extra.push(PreCheckItem { key: "bot_protection", title: format!("Bot protection rules (could not be checked: the switch refuses until they can be): {e}"), uses: Vec::new(), blocks: true }),
+                }
+            } else {
+                add("bot_protection", "Bot protection rules", true, lines(db, "SELECT name FROM bot_protection_rules WHERE is_active AND (expires_at IS NULL OR expires_at > NOW()) ORDER BY 1").await);
+            }
             add("waf", "Web application firewall (ModSecurity)", true, lines(db, "SELECT 'on for every site' FROM waf_config WHERE enabled LIMIT 1").await);
             add(
                 "cloudflare_origin_lock",
@@ -405,6 +456,13 @@ pub async fn pre_check(state: &AppState, target: WebServer, (guards, plain_http)
             );
         }
         WebServer::Nginx => {
+            // Rules Nginx leaves out (beyond its 500, or a pattern it cannot
+            // compile): MiraServe may enforce them today.
+            match crate::services::bot_protection::nginx_losses(db).await {
+                Ok(l) if l.is_empty() => {}
+                Ok(l) => extra.push(PreCheckItem { key: "bot_protection", title: "Bot protection rules Nginx would leave out".to_owned(), uses: l, blocks: true }),
+                Err(e) => extra.push(PreCheckItem { key: "bot_protection", title: format!("Bot protection rules (could not be checked: the switch refuses until they can be): {e}"), uses: Vec::new(), blocks: true }),
+            }
             add(
                 "htaccess_rules",
                 "Rewrite rules imported from .htaccess files (run Convert .htaccess again on Nginx)",
@@ -421,7 +479,18 @@ pub async fn pre_check(state: &AppState, target: WebServer, (guards, plain_http)
             );
         }
     }
+    // The visitor the switch's checks claim (the switch decides it the same
+    // way and refuses before it starts): a stored block that covers it is
+    // shown here first.
+    let current = webserver::current();
+    if current != target {
+        let live = if current == WebServer::MiraServe { webserver::miraserve::live_probe_needs() } else { crate::services::ip_filters::ProbeNeeds::default() };
+        if let Err(why) = crate::services::ip_filters::probe_identity(db, current, target, live).await {
+            extra.push(PreCheckItem { key: "probe_identity", title: "Blocks of the address the switch's checks use".to_owned(), uses: vec![why], blocks: true });
+        }
+    }
     items.extend(nginx_files);
+    items.extend(extra);
     items
 }
 
@@ -429,13 +498,19 @@ pub async fn pre_check(state: &AppState, target: WebServer, (guards, plain_http)
 /// confirmation: on MiraServe the rows of [`webserver::UNSUPPORTED`] the
 /// installed binary does not serve.
 #[must_use]
-pub fn not_available_on(target: WebServer, (guards, plain_http): (bool, bool)) -> Vec<&'static str> {
+pub fn not_available_on(target: WebServer, (guards, plain_http): (bool, bool), (lists, switched_off): (bool, bool)) -> Vec<&'static str> {
     if target == WebServer::Nginx {
         return Vec::new();
     }
+    // (The kill switch, `deny_lists = false`: no block list in any form.)
     webserver::UNSUPPORTED
         .iter()
-        .filter(|(key, _, _)| !(*key == "force_https" && plain_http) && !(guards && matches!(*key, "ip_rules" | "directory_privacy")))
+        .filter(|(key, _, _)| {
+            !(*key == "force_https" && plain_http)
+                && !(guards && *key == "directory_privacy")
+                && !(guards && !switched_off && *key == "ip_rules")
+                && !(lists && matches!(*key, "ip_rules" | "bot_protection"))
+        })
         .map(|(_, name, _)| *name)
         .collect()
 }
@@ -460,6 +535,9 @@ pub struct SwitchStatus {
     /// The web server this panel runs with now.
     pub current: &'static str,
     pub current_label: &'static str,
+    /// The installed versions (`None`: not installed or not readable).
+    pub current_version: Option<String>,
+    pub target_version: Option<String>,
     /// What a switch would go to.
     pub target: &'static str,
     pub target_label: &'static str,
@@ -514,9 +592,13 @@ pub async fn status(state: &AppState) -> SwitchStatus {
     let pre_check = if running { Vec::new() } else { pre_check(state, target, serves).await };
     let blocked = pre_check.iter().any(|i| i.blocks);
     let unavailable_reason = unavailable(target, running, upgrade_running);
+    let (nginx_v, miraserve_v) = tokio::join!(nginx_version_text(), miraserve_version_text());
+    let version_of = |w: WebServer| if w == WebServer::Nginx { nginx_v.clone() } else { miraserve_v.clone() };
     SwitchStatus {
         current: current.as_str(),
         current_label: webserver::label_of(current),
+        current_version: version_of(current),
+        target_version: version_of(target),
         target: target.as_str(),
         target_label: webserver::label_of(target),
         running,
@@ -529,7 +611,7 @@ pub async fn status(state: &AppState) -> SwitchStatus {
         log_truncated,
         pre_check,
         blocked,
-        not_available: if running { Vec::new() } else { not_available_on(target, serves) },
+        not_available: if running { Vec::new() } else { not_available_on(target, serves, miraserve_lists(state.config.web.miraserve.deny_lists).await) },
         what_happens: what_happens(current, target),
     }
 }
@@ -694,9 +776,9 @@ mod tests {
 
     #[test]
     fn targets_parse() {
-        assert_eq!(parse_target(" MiraServe ").unwrap(), WebServer::MiraServe);
+        assert_eq!(parse_target("miraserve").unwrap(), WebServer::MiraServe);
         assert_eq!(parse_target("nginx").unwrap(), WebServer::Nginx);
-        for bad in ["", "apache", "nginx;id", "miraserve nginx", "../nginx"] {
+        for bad in ["", "apache", "nginx;id", "miraserve nginx", "../nginx", " MiraServe ", "MiraServe ", "Nginx", "nginx\n"] {
             assert!(parse_target(bad).is_err(), "{bad}");
         }
         assert_eq!(other(WebServer::Nginx), WebServer::MiraServe);
@@ -767,12 +849,18 @@ mod tests {
 
     #[test]
     fn what_miraserve_lacks_follows_its_version() {
-        assert!(not_available_on(WebServer::Nginx, (false, false)).is_empty());
-        let old = not_available_on(WebServer::MiraServe, (false, false));
+        assert!(not_available_on(WebServer::Nginx, (false, false), (false, false)).is_empty());
+        let old = not_available_on(WebServer::MiraServe, (false, false), (false, false));
         assert!(old.contains(&"Password-protected folders") && old.contains(&"IP block list and country rules") && old.contains(&"Turning HTTPS redirection off"));
-        let new = not_available_on(WebServer::MiraServe, (true, true));
+        let new = not_available_on(WebServer::MiraServe, (true, true), (false, false));
         assert!(!new.contains(&"Password-protected folders") && !new.contains(&"Turning HTTPS redirection off"));
+        assert!(new.contains(&"Bot protection rules"));
+        let lists = not_available_on(WebServer::MiraServe, (true, true), (true, false));
+        assert!(!lists.contains(&"Bot protection rules") && !lists.contains(&"IP block list and country rules"));
         assert!(new.contains(&"Page cache") && new.contains(&"Web application firewall (ModSecurity)"));
+        // The kill switch: no block list at all.
+        let off = not_available_on(WebServer::MiraServe, (true, true), (false, true));
+        assert!(off.contains(&"IP block list and country rules") && off.contains(&"Bot protection rules"));
     }
 
     #[test]

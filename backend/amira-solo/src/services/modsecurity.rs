@@ -334,6 +334,8 @@ pub async fn list_events(db: &PgPool, query: WafEventQuery) -> Result<WafEventRe
 /// Appends the rule ID to the `disabled_rules` JSON array if not already
 /// present.
 pub async fn disable_rule(db: &PgPool, rule_id: &str) -> Result<(), AppError> {
+    // Refused before anything is saved where no WAF runs (MiraServe).
+    crate::services::webserver::require_nginx("waf")?;
     let rule_id = rule_id.trim();
     validate_rule_id(rule_id)?;
 
@@ -362,6 +364,7 @@ pub async fn disable_rule(db: &PgPool, rule_id: &str) -> Result<(), AppError> {
 
 /// Remove a ModSecurity rule ID from the disabled list (re-enable it).
 pub async fn enable_rule(db: &PgPool, rule_id: &str) -> Result<(), AppError> {
+    crate::services::webserver::require_nginx("waf")?;
     if rule_id.trim().is_empty() {
         return Err(AppError::Validation("rule_id cannot be empty".to_owned()));
     }
@@ -618,6 +621,7 @@ pub struct PreparedException {
 /// Check a request and resolve its website. Every value is validated
 /// (amira-waf) before it can reach the ModSecurity configuration.
 pub async fn prepare_exception(db: &PgPool, req: &WafExceptionRequest) -> Result<PreparedException, AppError> {
+    crate::services::webserver::require_nginx("waf")?;
     let rule_id = amira_waf::validate_rule_id(&req.rule_id).map_err(AppError::Validation)?;
     let target = match req.target.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
         Some(t) => Some(amira_waf::validate_target(t).map_err(AppError::Validation)?),
@@ -704,6 +708,7 @@ pub async fn create_exception(
     prepared: &PreparedException,
     created_by: Uuid,
 ) -> Result<WafException, AppError> {
+    crate::services::webserver::require_nginx("waf")?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO waf_exceptions (domain_id, rule_id, target, path_prefix, note, created_by) \
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
@@ -744,6 +749,8 @@ pub async fn get_exception(db: &PgPool, id: Uuid) -> Result<WafException, AppErr
 
 /// Delete an exception and reload ModSecurity without it.
 pub async fn delete_exception(db: &PgPool, id: Uuid) -> Result<(), AppError> {
+    // Refused before anything is changed where no WAF runs (MiraServe).
+    crate::services::webserver::require_nginx("waf")?;
     let done = sqlx::query("DELETE FROM waf_exceptions WHERE id = $1").bind(id).execute(db).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::NotFound);

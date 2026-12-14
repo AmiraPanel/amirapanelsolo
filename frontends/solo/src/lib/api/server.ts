@@ -268,6 +268,9 @@ export interface SwitchPreCheckItem {
 export interface WebServerSwitchStatus {
 	current: WebServerName;
 	current_label: string;
+	/** Installed versions (null: not installed or not readable). */
+	current_version?: string | null;
+	target_version?: string | null;
 	target: WebServerName;
 	target_label: string;
 	running: boolean;

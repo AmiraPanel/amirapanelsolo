@@ -338,9 +338,17 @@ async fn site_code(domain: String, https: bool) -> SiteStatus {
     let (port, scheme) = if https { (443, "https") } else { (80, "http") };
     let resolve = format!("{domain}:{port}:127.0.0.1");
     let url = format!("{scheme}://{domain}/");
+    // (The probe address as the visitor only where the one gate says so:
+    // services::ip_filters::loopback_probe_header.)
+    let header = crate::services::ip_filters::loopback_probe_header().map(|(k, v)| format!("{k}: {v}"));
+    let mut args: Vec<&str> = vec!["-s", "-k", "-o", "/dev/null", "-w", "%{http_code}"];
+    if let Some(h) = header.as_deref() {
+        args.extend(["-H", h]);
+    }
+    args.extend(["--connect-timeout", "5", "--max-time", "15", "--resolve", &resolve, &url]);
     let code = match run(
         "curl",
-        &["-s", "-k", "-o", "/dev/null", "-w", "%{http_code}", "--connect-timeout", "5", "--max-time", "15", "--resolve", &resolve, &url],
+        &args,
         None,
         Duration::from_secs(20),
     )

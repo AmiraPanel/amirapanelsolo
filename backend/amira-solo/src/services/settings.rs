@@ -195,6 +195,14 @@ pub async fn update_settings(
     let allowlist_changed = settings.contains_key(ADMIN_ALLOWED_IPS_KEY);
     if let Some(raw) = settings.get(ADMIN_ALLOWED_IPS_KEY) {
         validate_admin_allowed_ips(raw, caller_ip)?;
+        // MiraServe's exempt list holds it too: saved only when it can.
+        let entries = crate::services::ip_filters::admin_allowlist(Some(raw)).map_err(AppError::Validation)?;
+        if let Some(why) = crate::services::ip_filters::exempt_refusal("admin_allowed_ips", &entries) {
+            return Err(AppError::Validation(why));
+        }
+        if let Some(why) = crate::services::ip_filters::exempt_total_refusal(db, Some(&entries), None).await? {
+            return Err(AppError::Validation(why));
+        }
     }
 
     // Use a transaction so either all updates succeed or none.
@@ -221,6 +229,8 @@ pub async fn update_settings(
     // Make a new allowlist effective immediately rather than after the cache TTL.
     if allowlist_changed {
         crate::middleware::admin_ip_allowlist::invalidate().await;
+        // MiraServe's exempt list holds it too.
+        crate::services::web_guard::exempt_inputs_changed().await;
     }
 
     Ok(())

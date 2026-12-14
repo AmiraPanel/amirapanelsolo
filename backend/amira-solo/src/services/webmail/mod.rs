@@ -116,6 +116,7 @@ impl Webmail {
     /// Background upkeep: idle IMAP connections, expired sessions and their
     /// upload folders, limiter memory, orphaned rows of deleted mailboxes.
     pub fn spawn_maintenance(self: &Arc<Self>, db: PgPool) {
+        let _ = ALERT_DB.set(db.clone());
         let wm = Arc::clone(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -408,6 +409,7 @@ impl From<imap::ImapError> for WmError {
             ),
             E::MasterLogin(msg) => {
                 tracing::error!(target: LOG_TARGET, error = %msg, "webmail master login refused by Dovecot (check [webmail] master_password and the master passdb)");
+                master_login_alert();
                 Self::mail_unavailable("The mail server refused the webmail service login")
             }
             E::Connect(msg) | E::Protocol(msg) => {
@@ -417,6 +419,53 @@ impl From<imap::ImapError> for WmError {
             E::Timeout => Self::mail_unavailable("The mail server did not answer in time"),
         }
     }
+}
+
+/// The panel's database for [`master_login_alert`] (set when the webmail's
+/// upkeep starts).
+static ALERT_DB: std::sync::OnceLock<PgPool> = std::sync::OnceLock::new();
+/// When [`master_login_alert`] last raised one (Unix seconds).
+static LAST_MASTER_ALERT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// What the administrator reads when Dovecot refuses the webmail's own
+/// login (every visitor then sees "the mail server refused the webmail
+/// service login").
+pub const MASTER_LOGIN_ALERT: &str = "Webmail sign-in does not work: Dovecot refuses the webmail's service login. \
+The webmail's login is set up in /etc/dovecot/dovecot.conf (the blocks between '# BEGIN AMIRA WEBMAIL MASTER USER' and '# END AMIRA WEBMAIL LOGIN') \
+and /etc/dovecot/master-users; an upgrade writes them, but leaves the file unchanged when it cannot (its log says why, \
+for example a dovecot.conf without the quota plugin line). Run amira-solo-upgrade again and read its \
+'Amira Webmail' and 'Mail server' steps.";
+
+/// An alert on the Alerts page for a refused service login: at most one a
+/// day — none while an earlier one is not acknowledged, and none when one
+/// was raised in the last 24 hours (also before a restart). The day counts
+/// from an alert that was saved.
+fn master_login_alert() {
+    static IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = chrono::Utc::now().timestamp();
+    if now - LAST_MASTER_ALERT.load(std::sync::atomic::Ordering::Relaxed) < 86_400 {
+        return;
+    }
+    let Some(db) = ALERT_DB.get().cloned() else { return };
+    if IN_FLIGHT.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    tokio::spawn(async move {
+        let saved = sqlx::query(
+            "INSERT INTO alerts (alert_type, severity, message) SELECT 'webmail', 'critical', $1 \
+             WHERE NOT EXISTS (SELECT 1 FROM alerts WHERE alert_type = 'webmail' AND message = $1 \
+                               AND (NOT COALESCE(acknowledged, FALSE) OR created_at > NOW() - INTERVAL '24 hours'))",
+        )
+        .bind(MASTER_LOGIN_ALERT)
+        .execute(&db)
+        .await;
+        match saved {
+            // Raised now, or one stands already: either way the day starts.
+            Ok(_) => LAST_MASTER_ALERT.store(now, std::sync::atomic::Ordering::Relaxed),
+            Err(e) => tracing::warn!(target: LOG_TARGET, error = %e, "the webmail service login alert could not be saved"),
+        }
+        IN_FLIGHT.store(false, std::sync::atomic::Ordering::Release);
+    });
 }
 
 /// Dovecot answers like `[NONEXISTENT] Mailbox doesn't exist: X (0.001 + ...)`:
@@ -486,5 +535,16 @@ mod tests {
             "Mailbox doesn't exist: Foo"
         );
         assert_eq!(clean_server_text("[ALREADYEXISTS] Mailbox already exists"), "Mailbox already exists");
+    }
+
+    /// The administrator's alert names the blocks the installer really
+    /// writes, and what to run.
+    #[test]
+    fn the_service_login_alert_names_the_real_blocks() {
+        let installer = include_str!("../../../../../installer/solo/lib/webmail.sh");
+        for marker in ["# BEGIN AMIRA WEBMAIL MASTER USER", "# END AMIRA WEBMAIL LOGIN"] {
+            assert!(MASTER_LOGIN_ALERT.contains(marker.trim_start_matches("# ")) && installer.contains(marker), "{marker}");
+        }
+        assert!(MASTER_LOGIN_ALERT.contains("amira-solo-upgrade") && MASTER_LOGIN_ALERT.contains("/etc/dovecot/master-users"));
     }
 }

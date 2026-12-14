@@ -147,6 +147,13 @@ pub struct MiraserveConfig {
     /// ACME route's root is outside the account).
     #[serde(default)]
     pub owner_dir: bool,
+    /// Address lists (MiraServe 0.1.11 `deny-list`): the IP blocklists and
+    /// Bot Protection's address blocks as files under /etc/miraserve/lists,
+    /// User-Agent / Referer / path blocks as labelled rewrite rules. ON when
+    /// the installed binary has `deny-list` on its `features:` line.
+    /// `deny_lists = false` is the kill switch: those pages answer 422 "not
+    /// available with MiraServe" again (nothing half-enforced).
+    pub deny_lists: bool,
 }
 
 impl Default for MiraserveConfig {
@@ -186,6 +193,7 @@ impl Default for MiraserveConfig {
             access_auth: true,
             experimental_access_auth: false,
             owner_dir: false,
+            deny_lists: true,
         }
     }
 }

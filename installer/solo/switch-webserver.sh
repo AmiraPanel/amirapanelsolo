@@ -130,6 +130,7 @@ ${AMIRA_HOME_DEFAULT}/web
 /etc/logrotate.d/amira-solo-miraserve
 /etc/logrotate.d/nginx
 /etc/logrotate.d/nginx.disabled
+/etc/amira-cloudflared/real-ip.list
 EOF
     # The PHP-FPM [global] file install_miraserve
     # writes for every PHP version.
@@ -220,7 +221,9 @@ sw_acme_check() {
     want="${tok}.AmiraSwitchProbeAmiraSwitchProbeAmiraSwitch"
     sw_hook_acme_put "$1" "$tok" "$want" 2>/dev/null || { echo "  the panel cannot write a certificate token for ${1}"; return 1; }
     body="$(sw_mktemp)"
-    code="$(curl -s -m 15 -o "$body" -w '%{http_code}' --resolve "${name}:80:127.0.0.1" "http://${name}/.well-known/acme-challenge/${tok}" 2>/dev/null || true)"
+    local idh=()
+    mapfile -t idh < <(sw_probe_headers "$1")
+    code="$(curl -s -m 15 -o "$body" -w '%{http_code}' "${idh[@]}" --resolve "${name}:80:127.0.0.1" "http://${name}/.well-known/acme-challenge/${tok}" 2>/dev/null || true)"
     code="${code//[^0-9]/}"
     if [[ "$code" == "200" && "$(cat "$body")" == "$want" ]]; then ok=0; else echo "  a certificate token is not served for ${name} (HTTP ${code:-000}): Let's Encrypt could not issue or renew"; fi
     sw_hook_acme_remove "$1" "$tok" 2>/dev/null
@@ -567,6 +570,48 @@ mark_verdict() {
     return 0
 }
 
+# The probe identity (docs/MIRASERVE.md, "The probe address"),
+# decided by the panel's binary (`amira-solo webserver probe-identity
+# <target>`; the same rule as the panel's own checks): with a Cloudflare
+# Tunnel loopback is a trusted proxy, and MiraServe refuses a loopback
+# request without a visitor address on a site with address lists or access
+# lines. Then the switch's probes claim one visitor on BOTH servers —
+# MiraServe: X-Forwarded-For, Nginx: CF-Connecting-IP (believed from
+# loopback only while a tunnel is set up). Chosen ONCE in the pre-checks
+# (a stored block that covers the address refuses the switch there), kept
+# in the snapshot (probe-id, also when empty) and read back for the
+# "after", the roll back and a recovery. Without a tunnel, or with nothing
+# that refuses an unknown visitor: nothing is sent, as before.
+SW_PROBE_ID=""
+# sw_probe_identity <target>: the address, or nothing; exit 3 when a stored
+# block covers it (stderr says which), anything else when undecided.
+sw_probe_identity() {
+    sudo -u "${AMIRA_USER:-amira}" "${AMIRA_HOME_DEFAULT}/bin/amira-solo" webserver probe-identity "$1"
+}
+# sw_probe_id_load <snapshot>: the identity the snapshot holds. A snapshot
+# without a readable probe-id (an older one, a damaged one) asks the
+# panel's binary again, with a warning.
+sw_probe_id_load() {
+    if [[ -r "$1/probe-id" ]]; then
+        SW_PROBE_ID="$(head -n 1 "$1/probe-id")"
+    else
+        sw_log WARN "$1/probe-id is missing or cannot be read: the visitor of the checks is asked again"
+        SW_PROBE_ID="$(sw_probe_identity "$SW_TARGET" 2>/dev/null || true)"
+    fi
+    [[ "$SW_PROBE_ID" =~ ^[0-9.]*$ ]] || SW_PROBE_ID=""
+    SW_PROBE_ID_SET=1
+}
+# sw_probe_headers <server>: the curl arguments of the probe identity.
+sw_probe_headers() {
+    [[ -n "$SW_PROBE_ID" ]] || return 0
+    if [[ "$1" == "miraserve" ]]; then
+        printf '%s\n' -H "X-Forwarded-For: ${SW_PROBE_ID}"
+    else
+        printf '%s\n' -H "CF-Connecting-IP: ${SW_PROBE_ID}"
+    fi
+}
+SW_PROBE_SERVER=""
+
 # fetch <host> <scheme> <path> <body file> [<address>] [<Referer>]
 #   → "<status><TAB><content type><TAB><Location or empty>"
 # <address>: where the name is resolved to (default 127.0.0.1; an IPv6
@@ -576,7 +621,9 @@ fetch() {
     [[ "$scheme" == "http" ]] && port=80
     [[ "$addr" == *:* ]] && addr="[${addr}]"
     [[ -n "${6:-}" ]] && ref=(-H "Referer: $6")
-    out="$(curl -sk -m 15 -o "$4" -w '%{http_code}\t%{content_type}\t%{redirect_url}' --resolve "${host}:${port}:${addr}" -H 'Accept: text/html' "${ref[@]}" "${scheme}://${host}${path}" 2>/dev/null || true)"
+    local idh=()
+    mapfile -t idh < <(sw_probe_headers "$SW_PROBE_SERVER")
+    out="$(curl -sk -m 15 -o "$4" -w '%{http_code}\t%{content_type}\t%{redirect_url}' --resolve "${host}:${port}:${addr}" -H 'Accept: text/html' "${idh[@]}" "${ref[@]}" "${scheme}://${host}${path}" 2>/dev/null || true)"
     case "$out" in
         *$'\t'*$'\t'*) ;;
         *) out="${out%%$'\t'*}"; out="${out:-000}"$'\t\t' ;;
@@ -623,6 +670,7 @@ scheme_for() {
 # probe_all <server> <sites file: "domain<TAB>t|f[<TAB>kind]"> → "domain<TAB>status<TAB>page mark"
 probe_all() {
     local server="$1" domain cert kind
+    SW_PROBE_SERVER="$server"
     while IFS=$'\t' read -r domain cert kind; do
         [[ -z "$domain" ]] && continue
         printf '%s\t%s\n' "$domain" "$(SW_KIND="${kind:-}" probe_site "$domain" "$(scheme_for "$server" "$cert")")"
@@ -684,6 +732,7 @@ regex_literal_path() {
 #     "/ (IPv6 <address>)").
 probe_extra() {
     local server="$1" sites="$2" redirects="$3" regex="${4:-}" hotlink="${5:-}" v6="${6:-}" protected="${7:-}" domain cert kind source host path scheme ext
+    SW_PROBE_SERVER="$server"
     while IFS=$'\t' read -r domain cert kind; do
         [[ -z "$domain" ]] && continue
         scheme="$(scheme_for "$server" "$cert")"
@@ -880,37 +929,63 @@ shows_panel() {
 
 # toml_set_nginx <file>: remove the [web] sections the variant added.
 toml_set_nginx() {
-    # The file is in the panel's folder: read and written without following
-    # a link.
-    local text
+    sw_toml_strip_web "$1" apply
+}
+
+# sw_toml_strip_web <file> check|apply: solo.toml without its web server
+# part — every way TOML can write it: the tables [web] and [web.miraserve]
+# (spaces or quotes around the names and the dot), and `web.…` dotted keys
+# before the first table. The result must read as valid TOML without any
+# `web` key (Python's tomllib), else nothing is written and it fails:
+# `check` says so before a switch starts.
+sw_toml_strip_web() {
+    local text tmp rc=0
     text="$(safe_fs read "$1" - -)" || return 1
+    tmp="$(sw_mktemp)" || return 1
     /usr/bin/python3 -I -c '
-import re, sys
-out, skip = [], False
-for line in sys.stdin.read().splitlines():
-    head = re.match(r"^\s*\[([^\]]+)\]", line)
+import re, sys, tomllib
+mode = sys.argv[1]
+def name(h):
+    return ".".join(p.strip().strip("\"").strip("\x27") for p in h.split("."))
+out, skip, in_table = [], False, False
+source = sys.stdin.read()
+for line in source.splitlines():
+    head = re.match(r"^\s*\[\[?([^\[\]]+)\]\]?\s*(#.*)?$", line)
     if head:
-        skip = head.group(1).strip() in ("web", "web.miraserve")
+        in_table = True
+        skip = name(head.group(1)) in ("web", "web.miraserve")
+    elif not in_table and re.match(r"^\s*[\"\x27]?web[\"\x27]?\s*\.", line):
+        continue
     if not skip and not line.startswith("# Web server: MiraServe") and not line.startswith("# Remove this section (and install Nginx)") \
             and not line.startswith("# sudo amira-solo-switch-webserver nginx"):
         out.append(line)
-sys.stdout.write("\n".join(out).rstrip("\n") + "\n")
-' <<< "$text" | safe_fs write "$1" "${AMIRA_USER:-amira}:${AMIRA_GROUP:-amira}" 0600
+result = "\n".join(out).rstrip("\n") + "\n"
+# Exactly the file without its web server tables: anything else that was
+# lost (or a web table left) refuses.
+try:
+    before = tomllib.loads(source)
+    after = tomllib.loads(result)
+except tomllib.TOMLDecodeError:
+    sys.exit(3)
+before.pop("web", None)
+if "web" in after or after != before:
+    sys.exit(3)
+if mode == "apply":
+    sys.stdout.write(result)
+' "$2" <<< "$text" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    if [[ "$2" == "apply" ]]; then
+        safe_fs write "$1" "${AMIRA_USER:-amira}:${AMIRA_GROUP:-amira}" 0600 < "$tmp" || rc=1
+    fi
+    rm -f -- "$tmp"
+    return "$rc"
 }
 
-# toml_web_server <file> → nginx | miraserve. ([webmail] is not [web].)
+# toml_web_server <file> → nginx | miraserve (`[web] server`, read with the
+# one TOML reader). A file that cannot be read is refused, never "nginx".
 toml_web_server() {
-    safe_fs read "$1" - - 2>/dev/null | /usr/bin/python3 -I -c '
-import re, sys
-section, server = "", "nginx"
-for line in sys.stdin.read().splitlines():
-    head = re.match(r"^\s*\[([^\]]+)\]", line)
-    if head:
-        section = head.group(1).strip()
-    elif section == "web" and re.match(r"^\s*server\s*=\s*\"miraserve\"", line):
-        server = "miraserve"
-print(server)
-'
+    local v
+    v="$(sw_toml_get "$1" web.server)" || return 1
+    if [[ "$v" == "miraserve" ]]; then echo miraserve; else echo nginx; fi
 }
 
 unit_of() { if [[ "$1" == "nginx" ]]; then echo nginx; else echo miraserve; fi; }
@@ -1010,6 +1085,25 @@ sw_miraserve_guards() {
     return 0
 }
 
+# sw_miraserve_has_lists: the MiraServe binary names `deny-list` (address
+# lists, 0.1.11) on the `features:` line of `miraserve version`.
+sw_miraserve_has_lists() {
+    "${AMIRA_MIRASERVE_BIN:-/usr/local/bin/miraserve}" version 2>/dev/null | awk '/^features:/ { gsub(/,/, " "); for (i = 1; i <= NF; i++) if ($i == "deny-list") f = 1 } END { exit !f }'
+}
+
+# sw_miraserve_lists_off: the binary has address lists and `[web.miraserve]
+# deny_lists = false` (the kill switch) turns them off.
+sw_miraserve_lists_off() {
+    sw_miraserve_has_lists || return 1
+    sw_toml_lists_off "${AMIRA_HOME_DEFAULT}/config/solo.toml"
+}
+
+# sw_miraserve_lists: MiraServe enforces IP block lists and Bot Protection
+# rules as address lists (the binary has them, the kill switch is not off).
+sw_miraserve_lists() {
+    sw_miraserve_has_lists && ! sw_miraserve_lists_off
+}
+
 # sw_miraserve_plain_http: the MiraServe binary the switch installs serves a
 # site over plain HTTP (`http "serve"`, MiraServe 0.1.3) — the same three
 # shapes the panel's feature probe asks for (amira-miraserve features.rs,
@@ -1049,9 +1143,19 @@ sw_hook_losses() {
         # lists are enforced (owner decision): only a password on ONE
         # folder is lost then.
         local folders="p.is_active" lists="SELECT 'every site: IP block list ' || name || ' — not enforced by MiraServe' FROM ip_blocklists WHERE is_active UNION ALL "
+        local rules="SELECT 'every site: bot protection rule ' || name || ' — not enforced by MiraServe' FROM bot_protection_rules WHERE is_active AND (expires_at IS NULL OR expires_at > NOW()) UNION ALL "
         if sw_miraserve_guards; then
             folders="p.is_active AND trim(both '/' from p.directory_path) <> ''"
-            lists=""
+            # Before address lists (0.1.11) the lists are `access` lines;
+            # with the kill switch off nothing enforces them.
+            sw_miraserve_lists_off || lists=""
+        fi
+        # Address lists (0.1.11+): the lists and the rules MiraServe can
+        # express are carried over; the panel's binary lists the others.
+        local rule_lines=""
+        if sw_miraserve_lists; then
+            lists="" rules=""
+            rule_lines="$(sudo -u "${AMIRA_USER:-amira}" "${AMIRA_HOME_DEFAULT}/bin/amira-solo" webserver rule-losses)" || return 1
         fi
         # Before MiraServe 0.1.3 a site is served only over HTTPS:
         # one without a certificate would redirect to a
@@ -1062,7 +1166,7 @@ sw_hook_losses() {
             nocert=""
         fi
         local db_lines files
-        db_lines="$(sw_hook_psql -c "SELECT d.domain || ': password-protected folder /' || trim(both '/' from p.directory_path) || ' — MiraServe protects only a whole site: it would be PUBLIC' FROM directory_privacy p JOIN domains d ON d.id = p.domain_id WHERE ${folders} UNION ALL ${lists}SELECT 'every site: bot protection rule ' || name || ' — not enforced by MiraServe' FROM bot_protection_rules WHERE is_active UNION ALL SELECT 'every site: the web application firewall (ModSecurity) — MiraServe has none' FROM waf_config WHERE enabled UNION ALL SELECT d.domain || ': Cloudflare origin lock — not enforced by MiraServe' FROM domain_cf_configs c JOIN domains d ON d.id = c.domain_id WHERE c.origin_lockdown ${nocert}ORDER BY 1")" || return 1
+        db_lines="$(sw_hook_psql -c "SELECT d.domain || ': password-protected folder /' || trim(both '/' from p.directory_path) || ' — MiraServe protects only a whole site: it would be PUBLIC' FROM directory_privacy p JOIN domains d ON d.id = p.domain_id WHERE ${folders} UNION ALL ${lists}${rules}SELECT 'every site: the web application firewall (ModSecurity) — MiraServe has none' FROM waf_config WHERE enabled UNION ALL SELECT d.domain || ': Cloudflare origin lock — not enforced by MiraServe' FROM domain_cf_configs c JOIN domains d ON d.id = c.domain_id WHERE c.origin_lockdown ${nocert}ORDER BY 1")" || return 1
         # Nginx files no panel writer produces (rules written by hand, custom
         # snippets), and rules of panel snippets the database cannot give
         # MiraServe (AI Guard blocks of paths that are not hidden, Convert
@@ -1071,9 +1175,16 @@ sw_hook_losses() {
         # (fail closed).
         files="$(sw_hook_foreign_files)" || return 1
         [[ -z "$db_lines" ]] || printf '%s\n' "$db_lines"
+        [[ -z "$rule_lines" ]] || printf '%s\n' "$rule_lines"
         [[ -z "$files" ]] || printf '%s\n' "$files"
         return 0
     fi
+    # Bot Protection rules Nginx leaves out (beyond its 500 rules, or a
+    # pattern it cannot compile; MiraServe may enforce them today): the
+    # panel's binary lists them. A listing that fails refuses (fail closed).
+    local nginx_rules
+    nginx_rules="$(sudo -u "${AMIRA_USER:-amira}" "${AMIRA_HOME_DEFAULT}/bin/amira-solo" webserver rule-losses nginx)" || return 1
+    [[ -z "$nginx_rules" ]] || printf '%s\n' "$nginx_rules"
     # Rules of an .htaccess import. Only a table or column this version does
     # not have yet is "nothing to say"; a query that fails refuses (fail
     # closed).
@@ -1090,9 +1201,35 @@ sw_hook_losses() {
 # The panel's own port besides 443 (`[panel] port` in solo.toml; 3080 by the
 # installer), or nothing.
 sw_panel_port() {
-    # Read without following a link.
-    safe_fs read "${AMIRA_HOME_DEFAULT}/config/solo.toml" - - 2>/dev/null \
-        | sed -n '/^\[panel\]/,/^\[/s/^port *= *\([0-9][0-9]*\) *$/\1/p' | head -n 1
+    local v
+    # (A file that cannot be read is a failure, never "no port".)
+    v="$(sw_toml_get "${AMIRA_HOME_DEFAULT}/config/solo.toml" panel.port)" || return 1
+    [[ "$v" =~ ^[0-9]{1,5}$ ]] && printf '%s\n' "$v"
+    return 0
+}
+
+# sw_toml_get <solo.toml> <dotted key>: the value as TOML reads it (Python's
+# tomllib: every valid way of writing a table or a key), `true`/`false` for
+# a boolean, nothing when it is not set. Returns 2 when the file cannot be
+# read or is not valid TOML. The one reader of solo.toml in this script.
+sw_toml_get() {
+    local text
+    text="$(safe_fs read "$1" - - 2>/dev/null)" || return 2
+    /usr/bin/python3 -I -c '
+import sys, tomllib
+try:
+    d = tomllib.loads(sys.stdin.read())
+except Exception:
+    sys.exit(2)
+for k in sys.argv[1].split("."):
+    if not isinstance(d, dict) or k not in d:
+        sys.exit(0)
+    d = d[k]
+if isinstance(d, bool):
+    print("true" if d else "false")
+elif isinstance(d, (int, float, str)):
+    print(d)
+' "$2" <<< "$text"
 }
 
 # sw_panel_port_code <host> <port>: what the panel's health address answers
@@ -1163,6 +1300,8 @@ sw_hook_install() {
         if command -v nginx >/dev/null 2>&1 && [[ -f /etc/nginx/nginx.conf && -f /etc/nginx/sites-available/amira-solo-panel.conf ]]; then
             # Installed by an earlier switch, stopped and masked by a roll back.
             systemctl stop nginx >/dev/null 2>&1 || true
+            # Its panel site listens on the panel port solo.toml has now.
+            sw_nginx_panel_port apply "${SW_PANEL_PORT:-$(sw_panel_port)}" || return 1
             return 0
         fi
         sw_log STEP "Installing the Nginx component (not started)..."
@@ -1195,6 +1334,105 @@ sw_hook_install() {
         AMIRA_SOLO_WEB_SERVER=miraserve MIRASERVE_NO_START=1 MIRASERVE_KEEP_TOML=1 install_miraserve || exit 1' && sw_install_verify miraserve
 }
 
+# sw_nginx_panel_port check|apply <port>: the Nginx panel site's own port
+# (the managed pair in the server block that listens on 443: one IPv4 and
+# one IPv6 `listen` of the same port, or the IPv4 one alone) becomes
+# <port> (nothing to do for 443 or 80) — nothing else in the
+# file changes, its mode and owner stay, nothing is written when the port
+# is already right. `check` only says whether that pair can be found.
+# Returns 3 when it cannot (another listener was added to that block, or
+# the block is not there), 4 for a port that cannot be the panel's.
+SW_PANEL_PORT_PY="$(cat <<'PYEOF'
+import os, re, sys, tempfile
+mode, path, port = sys.argv[1], sys.argv[2], sys.argv[3]
+if not re.fullmatch(r"[0-9]{1,5}", port) or not (1 <= int(port) <= 65535):
+    sys.exit(4)
+with open(path, encoding="utf-8") as f:
+    text = f.read()
+lines = text.split("\n")
+# Every listen line of the server blocks: (line, address part, params).
+LISTEN = re.compile(r"^(\s*listen\s+)(\S+?)(\s+[^;#]*)?;\s*(#.*)?$")
+blocks, depth, cur = [], 0, None
+for i, line in enumerate(lines):
+    code = line.split("#", 1)[0]
+    if depth == 0 and re.match(r"\s*server\s*\{", code):
+        cur = []
+    elif cur is not None and depth == 1 and re.match(r"\s*listen\s", code):
+        m = LISTEN.match(line)
+        if not m:
+            sys.exit(3)
+        cur.append((i, m.group(2), m.group(3) or ""))
+    depth += code.count("{") - code.count("}")
+    if depth == 0 and cur is not None:
+        blocks.append(cur)
+        cur = None
+def port_of(spec):
+    m = re.fullmatch(r"(?:\[[0-9a-fA-F:.]*\]:|[^\[\]:]+:)?([0-9]{1,5})", spec)
+    return m.group(1) if m else None
+panel = [b for b in blocks if any(port_of(a) == "443" for _, a, _ in b)]
+if len(panel) != 1:
+    sys.exit(3)
+has_v6_443 = any(a == "[::]:443" for _, a, _ in panel[0])
+own = [(i, a, prm) for i, a, prm in panel[0] if port_of(a) not in ("80", "443")]
+# The panel site's own pair: `listen N ssl;` and, when the 443 listeners
+# have an IPv6 one, `listen [::]:N ssl;` — no address bound, TLS. Anything
+# else is someone's own listener: refused, never rewritten.
+for _, a, prm in own:
+    if not (re.fullmatch(r"[0-9]{1,5}", a) or re.fullmatch(r"\[::\]:[0-9]{1,5}", a)):
+        sys.exit(3)
+    if not re.search(r"(^|\s)ssl(\s|$)", prm):
+        sys.exit(3)
+if own:
+    ports = {port_of(a) for _, a, _ in own}
+    if len(ports) != 1 or sorted(a.startswith("[") for _, a, _ in own) != ([False, True] if has_v6_443 else [False]):
+        sys.exit(3)
+    cur_port = ports.pop()
+else:
+    cur_port = None
+# The panel on 443 or 80: served by those listeners; a pair left from an
+# earlier panel port is removed (it would keep that port bound).
+if port in ("80", "443"):
+    if mode == "check" or not own:
+        sys.exit(0)
+    drop = {i for i, _, _ in own}
+    lines = [l for n, l in enumerate(lines) if n not in drop]
+elif not own:
+    # No pair left (an earlier switch with the panel on 443 or 80): written
+    # again after the block's last listener, as the installer writes it.
+    if mode == "check":
+        sys.exit(0)
+    last = max(i for i, _, _ in panel[0])
+    indent = re.match(r"^(\s*)", lines[last]).group(1)
+    pair = [indent + "listen " + port + " ssl;"] + ([indent + "listen [::]:" + port + " ssl;"] if has_v6_443 else [])
+    lines[last + 1:last + 1] = pair
+else:
+    if mode == "check" or cur_port == port:
+        sys.exit(0)
+    for i, a, _ in own:
+        m = LISTEN.match(lines[i])
+        lines[i] = m.group(1) + ("[::]:" if a.startswith("[") else "") + port + (m.group(3) or "") + ";" + ((" " + m.group(4)) if m.group(4) else "")
+st = os.stat(path)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".amira-panel-port-")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    os.chmod(tmp, st.st_mode & 0o7777)
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    raise
+PYEOF
+)"
+sw_nginx_panel_port() {
+    local mode="$1" port="$2" f=/etc/nginx/sites-available/amira-solo-panel.conf
+    [[ -n "$port" && -f "$f" && ! -L "$f" ]] || return 0
+    /usr/bin/python3 -I -c "$SW_PANEL_PORT_PY" "$mode" "$f" "$port"
+}
+
 # sw_install_verify <server>: what the install step must have left behind,
 # checked after it — a step that "succeeded" with a failed command in the
 # middle does not get past this.
@@ -1224,6 +1462,7 @@ sw_install_verify() {
         grep -q "^user:${AMIRA_USER}:r-x" <<< "$acl" || missing+=("the panel's read access to ${MIRASERVE_LOG_DIR} (ACL user:${AMIRA_USER}:r-x)")
         grep -q "^default:user:${AMIRA_USER}:r" <<< "$acl" || missing+=("the default ACL on ${MIRASERVE_LOG_DIR} (default:user:${AMIRA_USER}:r)")
         [[ -d /etc/miraserve/auth && ! -L /etc/miraserve/auth ]] || missing+=("/etc/miraserve/auth")
+        [[ -d /etc/miraserve/lists && ! -L /etc/miraserve/lists ]] || missing+=("/etc/miraserve/lists")
         [[ -f "$MIRASERVE_CONF" && ! -L "$MIRASERVE_CONF" ]] || missing+=("$MIRASERVE_CONF as a plain file")
     fi
     [[ ${#missing[@]} -eq 0 ]] && return 0
@@ -1251,10 +1490,12 @@ sw_strict() {
         [[ -e "$3" ]] || exit 97
         SCRIPT_DIR="$1"
         source "$SCRIPT_DIR/lib/common.sh" >/dev/null 2>&1
+        # The panel port solo.toml has (common.sh sets the installer default).
+        [[ -n "${4:-}" ]] && PANEL_PORT="$4"
         source "$SCRIPT_DIR/lib/miraserve.sh"
         set +e -u -o pipefail       # as install.sh runs a component; every step returns its failure
         eval "$2"
-    ' sw-install "$SCRIPT_DIR" "$1" "$go" &
+    ' sw-install "$SCRIPT_DIR" "$1" "$go" "${SW_PANEL_PORT:-$(sw_panel_port)}" &
     SW_CHILD_PID=$!
     if ! sw_journal_note "install_pid=$SW_CHILD_PID"; then
         kill -KILL "$SW_CHILD_PID" 2>/dev/null; wait "$SW_CHILD_PID" 2>/dev/null; SW_CHILD_PID=""
@@ -1304,18 +1545,53 @@ sw_nginx_log_dir() {
     mkdir -p /var/log/nginx && chown root:adm /var/log/nginx && chmod 0755 /var/log/nginx
 }
 
+# sw_prune_snapshots <keep>: the switch's snapshots of earlier switches
+# beyond the newest <keep> go (each holds a copy of the configuration; the
+# new one makes <keep>+1). Only folders of the switch's own name pattern,
+# never through a link.
+sw_prune_snapshots() {
+    local keep="$1" d
+    find /root -maxdepth 1 -type d -regextype posix-extended -regex '/root/amira-switch-[0-9]{14}(-r[0-9]+)?' -printf '%f\n' 2>/dev/null \
+        | sort -r | tail -n +$((keep + 1)) | while read -r d; do
+            [[ -n "$d" && ! -L "/root/$d" ]] && rm -rf -- "/root/$d"
+        done
+    return 0
+}
+
 sw_hook_convert() {
     # AMIRA_SWITCH_PID: the conversion ends itself when this switch is gone
     # (it must not go on writing under a recovery).
     # AMIRA_SWITCH_ACCEPT_LOSS: what the owner accepted to lose is a note,
     # anything else not carried over fails the conversion.
+    # To MiraServe: solo.toml gets its [web.miraserve] section only after
+    # the conversion (sw_hook_panel_config); the conversion writes the panel
+    # site with the SAME names and port that section will hold, so the panel
+    # answers by its addresses from MiraServe's first request.
+    local names="" port=""
+    if [[ "$1" == "miraserve" ]]; then
+        names="$(_miraserve_panel_names | paste -sd, -)"
+        # The port solo.toml's [panel] has (what miraserve_configure_solo_toml
+        # writes next), else the installer's.
+        port="${SW_PANEL_PORT:-$(sw_panel_port)}"
+        port="${port:-${PANEL_PORT:-}}"
+    fi
     sudo -u "${AMIRA_USER:-amira}" env AMIRA_SWITCH_PID="$$" AMIRA_SWITCH_ACCEPT_LOSS="${AMIRA_SWITCH_ACCEPT_LOSS:-0}" \
+        AMIRA_SWITCH_PANEL_HOSTS="$names" AMIRA_SWITCH_PANEL_PORT="$port" \
         "${AMIRA_HOME_DEFAULT}/bin/amira-solo" webserver convert "$1"
 }
 
 # solo.toml and what the panel's unit waits for.
 sw_hook_panel_config() {
-    local target="$1" toml="${AMIRA_HOME_DEFAULT}/config/solo.toml"
+    local target="$1" toml="${AMIRA_HOME_DEFAULT}/config/solo.toml" lists_off=0
+    # The kill switch of the address lists (`[web.miraserve] deny_lists =
+    # false`) is the owner's: kept across the rewrite, in both directions
+    # (the conversion already read it).
+    local rc=0
+    sw_toml_lists_off "$toml" || rc=$?
+    case "$rc" in
+        0) lists_off=1 ;;
+        2) return 1 ;;
+    esac
     toml_set_nginx "$toml" || return 1
     mkdir -p "/etc/systemd/system/amira-solo.service.d"
     if [[ "$target" == "miraserve" ]]; then
@@ -1323,7 +1599,56 @@ sw_hook_panel_config() {
     else
         rm -f "/etc/systemd/system/amira-solo.service.d/webserver.conf"
     fi
+    if (( lists_off )); then
+        sw_toml_put_lists_off "$toml" || return 1
+    fi
     safe_fs meta "$toml" "${AMIRA_USER:-amira}:${AMIRA_GROUP:-amira}" - || return 1
+}
+
+# sw_toml_lists_off <solo.toml>: `[web.miraserve] deny_lists = false` is set.
+sw_toml_lists_off() {
+    # 0: switched off; 1: not; 2: the file cannot be read (never "on").
+    local v
+    v="$(sw_toml_get "$1" web.miraserve.deny_lists)" || return 2
+    [[ "$v" == "false" ]]
+}
+
+# sw_toml_put_lists_off <solo.toml>: `deny_lists = false` in [web.miraserve]
+# (the section made when it is not there: Nginx keeps it for the next switch).
+sw_toml_put_lists_off() {
+    local text tmp rc
+    text="$(safe_fs read "$1" - -)" || return 1
+    tmp="$(sw_mktemp)" || return 1
+    /usr/bin/python3 -I -c '
+import re, sys, tomllib
+text = sys.stdin.read()
+def off(t):
+    try:
+        return tomllib.loads(t).get("web", {}).get("miraserve", {}).get("deny_lists") is False
+    except Exception:
+        return None
+if off(text):
+    out = text
+else:
+    lines, done = text.splitlines(), False
+    res = []
+    for line in lines:
+        res.append(line)
+        if not done and re.match(r"^\s*\[\s*web\s*\.\s*miraserve\s*\]\s*(#.*)?$", line):
+            res.append("deny_lists = false")
+            done = True
+    if not done:
+        res += ["", "[web.miraserve]", "# Address lists switched off (kept across web server switches).", "deny_lists = false"]
+    out = "\n".join(res).rstrip("\n") + "\n"
+    # Written only as valid TOML that says it.
+    if not off(out):
+        sys.exit(1)
+sys.stdout.write(out)
+' <<< "$text" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+    safe_fs write "$1" "${AMIRA_USER:-amira}:${AMIRA_GROUP:-amira}" 0600 < "$tmp"
+    rc=$?
+    rm -f -- "$tmp"
+    return "$rc"
 }
 
 sw_policy_cleanup() {
@@ -1490,6 +1815,8 @@ sw_do_rollback() {
     fi
     # The old server serves its old files: a body that differs is a page
     # that changes by itself, not a failed restore (SW_LENIENT).
+    # (A recovery in a new run: the same identity as the snapshot's.)
+    [[ -n "${SW_PROBE_ID_SET:-}" ]] || sw_probe_id_load "$SW_SNAP"
     probe_all "$SW_CURRENT" "$SW_SITES" > "$SW_SNAP/after-rollback.tsv"
     probe_extra "$SW_CURRENT" "$SW_SITES" "$SW_SNAP/redirects.tsv" "$SW_SNAP/regex-redirects.tsv" "$SW_SNAP/hotlink.tsv" "$(cat "$SW_SNAP/ipv6" 2>/dev/null)" "$SW_SNAP/protected.tsv" > "$SW_SNAP/after-rollback-extra.tsv"
     n=0
@@ -1618,7 +1945,10 @@ sw_main() {
     # solo.toml was being restored must still be recovered).
     [[ -f "$SW_JOURNAL" ]] && sw_recover
     [[ -f "$toml" && -x "${AMIRA_HOME_DEFAULT}/bin/amira-solo" ]] || sw_refuse "Amira Solo is not installed here (${AMIRA_HOME_DEFAULT}/config/solo.toml, ${AMIRA_HOME_DEFAULT}/bin/amira-solo)"
-    SW_CURRENT="$(toml_web_server "$toml")"
+    SW_CURRENT="$(toml_web_server "$toml")" || sw_refuse "${toml} cannot be read as TOML: fix it first"
+    # The switch rewrites its web server part: a form it cannot rewrite
+    # safely is refused here, before anything is changed.
+    sw_toml_strip_web "$toml" check || sw_refuse "the [web] part of ${toml} is written in a form the switch cannot rewrite safely: keep [web] and [web.miraserve] as plain tables, then run this again"
     if [[ "$SW_CURRENT" == "$SW_TARGET" ]]; then
         # "Nothing to do" only when the target really serves.
         if sw_is_serving "$SW_TARGET"; then
@@ -1669,17 +1999,49 @@ sw_main() {
         fi
     fi
 
+    # The probe identity, once, before anything changes.
+    local pid_rc=0 pid_err
+    pid_err="$(sw_mktemp)"
+    SW_PROBE_ID="$(sw_probe_identity "$SW_TARGET" 2>"$pid_err")" || pid_rc=$?
+    if (( pid_rc != 0 )); then
+        local why
+        why="$(awk 'NR <= 3 { sub(/^amira-solo: /, ""); print }' "$pid_err")"
+        rm -f "$pid_err"; rm -rf "$scratch"
+        if (( pid_rc == 3 )); then sw_refuse "$why"; fi
+        sw_refuse "the visitor address of the checks could not be decided (${why:-no answer})"
+    fi
+    rm -f "$pid_err"
+    [[ "$SW_PROBE_ID" =~ ^[0-9.]*$ ]] || { rm -rf "$scratch"; sw_refuse "the visitor address of the checks is not an address (${SW_PROBE_ID})"; }
+    printf '%s\n' "$SW_PROBE_ID" > "$scratch/probe-id"
+    SW_PROBE_ID_SET=1
+
+    # An Nginx kept from an earlier switch gets the panel port of solo.toml
+    # on its panel site: refused here when that site's own pair of listeners
+    # cannot be told apart (another listener was added to it).
+    if [[ "$SW_TARGET" == "nginx" ]] && command -v nginx >/dev/null 2>&1 && [[ -f /etc/nginx/nginx.conf && -f /etc/nginx/sites-available/amira-solo-panel.conf ]]; then
+        local pport rc=0
+        pport="$(sw_panel_port)"
+        sw_nginx_panel_port check "$pport" || rc=$?
+        if (( rc != 0 )); then
+            rm -rf "$scratch"
+            sw_refuse "the panel port ${pport} cannot be set on the panel's Nginx site (/etc/nginx/sites-available/amira-solo-panel.conf: besides 443 its 443 server block must have exactly the panel's own pair — \"listen <port> ssl;\" and, when it listens on [::]:443, \"listen [::]:<port> ssl;\" — with no address); edit it, then run this again"
+        fi
+    fi
+
     echo ""
     echo "== Switching the web server: ${SW_CURRENT} → ${SW_TARGET} =="
 
     # ── 0. snapshot ─────────────────────────────────────────────────────────
     SW_STAGE="snapshot"
+    # Older snapshots: the newest two stay next to this one (only a switch
+    # that takes one prunes).
+    sw_prune_snapshots 2
     sw_log STEP "Snapshot into ${SW_SNAP} ..."
     SW_SITES_FILE="$scratch/sites.tsv"
     if ! snapshot_take "$SW_SNAP"; then rm -rf "$scratch"; sw_refuse "the snapshot could not be taken"; fi
     SW_SITES_FILE=""
     mv "$scratch/sites.tsv" "$SW_SITES"; mv "$scratch/redirects.tsv" "$SW_SNAP/redirects.tsv"
-    mv "$scratch/regex-redirects.tsv" "$SW_SNAP/regex-redirects.tsv"; mv "$scratch/hotlink.tsv" "$SW_SNAP/hotlink.tsv"; mv "$scratch/protected.tsv" "$SW_SNAP/protected.tsv"; rm -rf "$scratch"
+    mv "$scratch/regex-redirects.tsv" "$SW_SNAP/regex-redirects.tsv"; mv "$scratch/hotlink.tsv" "$SW_SNAP/hotlink.tsv"; mv "$scratch/protected.tsv" "$SW_SNAP/protected.tsv"; mv "$scratch/probe-id" "$SW_SNAP/probe-id"; rm -rf "$scratch"
     if sw_hook_nginx_pkg_installed; then echo installed > "$SW_SNAP/nginx-pkg"; else echo absent > "$SW_SNAP/nginx-pkg"; fi
     sw_hook_db_save "$SW_SNAP" 2>/dev/null || sw_refuse "table web_proxy_sites could not be saved"
     sw_hook_ipv6 > "$SW_SNAP/ipv6"
@@ -1694,10 +2056,15 @@ sw_main() {
     # Every page twice: a page that changes by itself is compared by status.
     local panel_host
     panel_host="$(sw_hook_panel_host || true)"
+    # (fetch sends the probe identity's header for this server.)
+    SW_PROBE_SERVER="$SW_CURRENT"
     panel_marks "$panel_host"
     SW_PANEL_PORT="$(sw_panel_port)"
     SW_PANEL_PORT_BEFORE="$(sw_panel_port_code "$panel_host" "$SW_PANEL_PORT")"
     [[ -n "$SW_PANEL_HEALTH" ]] || sw_log WARN "The panel did not answer on its name (${panel_host:-no hostname set}): a site that shows the panel instead of its own page will not be recognised."
+    # One probe identity for the whole switch (before, after, roll back),
+    # chosen in the pre-checks.
+    [[ -z "$SW_PROBE_ID" ]] || sw_log INFO "A Cloudflare Tunnel is set up and sites refuse unknown visitors: every check asks as the visitor ${SW_PROBE_ID} (on both servers)"
     SW_PROBE_TWICE=1 probe_all "$SW_CURRENT" "$SW_SITES" > "$SW_SNAP/before.tsv"
     SW_PROBE_TWICE=1 probe_extra "$SW_CURRENT" "$SW_SITES" "$SW_SNAP/redirects.tsv" "$SW_SNAP/regex-redirects.tsv" "$SW_SNAP/hotlink.tsv" "$v6" "$SW_SNAP/protected.tsv" > "$SW_SNAP/before-extra.tsv"
     shows_panel "$SW_SITES" > "$SW_SNAP/before-panel.tsv"
@@ -1816,7 +2183,7 @@ sw_main() {
         # it. Said, not a reason to roll back.
         sw_log WARN "An address with a path after the script (/index.php/route) is passed to PHP by MiraServe and not by Nginx (the released product does that); these sites answer it differently now:"
         echo "$pathinfo"
-        note=" Note: $(echo "$pathinfo" | wc -l) PHP site(s) answer /index.php/<route> differently on ${SW_TARGET} (see above)."
+        note=" Note: $(echo "$pathinfo" | wc -l) PHP site(s) answer /index.php/<route> differently on ${SW_TARGET} (see the log)."
     fi
     # Password-protected folders: their own heading.
     local protected_notes
@@ -1824,7 +2191,7 @@ sw_main() {
     if [[ -n "$protected_notes" ]]; then
         sw_log WARN "Password-protected folders answer differently than before:"
         echo "$protected_notes"
-        note="${note} Note: $(echo "$protected_notes" | wc -l) protected folder(s) answer differently (see above)."
+        note="${note} Note: $(echo "$protected_notes" | wc -l) protected folder(s) answer differently (see the log)."
     fi
     query="$(cat "$SW_SNAP/query.txt")"
     if [[ -n "$query" ]]; then
@@ -1833,11 +2200,11 @@ sw_main() {
         # string" said. Said, not a reason to roll back.
         sw_log WARN "A redirect asked with a query string (?x=1) does not carry the query string as before (an older panel binary drops it on Nginx; Save the redirect again after an upgrade):"
         echo "$query"
-        note="${note} Note: $(echo "$query" | wc -l) redirect(s) carry the query string differently (see above)."
+        note="${note} Note: $(echo "$query" | wc -l) redirect(s) carry the query string differently (see the log)."
     fi
     if [[ -n "$panel_released" ]]; then
         sw_log WARN "On Nginx the HTTPS address of a site WITHOUT a certificate shows the panel's login page (the released product does that): ${panel_released}"
-        note="${note} Note: $(echo "$panel_released" | wc -w) site(s) without a certificate show the panel over HTTPS (see above)."
+        note="${note} Note: $(echo "$panel_released" | wc -w) site(s) without a certificate show the panel over HTTPS (see the log)."
     fi
     better="$(cat "$SW_SNAP/better.txt")"
     if [[ -n "$better" ]]; then
