@@ -1,5 +1,6 @@
 pub mod account_usage;
 pub mod accounts;
+pub mod local_lock;
 pub mod maintenance;
 pub mod acme_dns_check;
 pub mod agent_upload;

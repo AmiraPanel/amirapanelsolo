@@ -21,7 +21,7 @@ by hand.
 
 - **Phetsarath** (Lao): SIL Open Font License 1.1 (`frontends/solo/static/fonts/phetsarath-lao/LICENSE.txt`).
 
-## Rust crates compiled into `amira-solo` (357)
+## Rust crates compiled into `amira-solo` (358)
 
 | Crate | Version | Licence | Source |
 |---|---|---|---|
@@ -30,7 +30,7 @@ by hand.
 | aes | 0.8.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-ciphers |
 | aes-gcm | 0.10.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/AEADs |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 | https://github.com/zakarumych/allocator-api2 |
-| ammonia | 4.2.5 | MIT OR Apache-2.0 | https://github.com/rust-ammonia/ammonia |
+| ammonia | 4.2.6 | MIT OR Apache-2.0 | https://github.com/rust-ammonia/ammonia |
 | anyhow | 1.0.104 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
 | asn1-rs | 0.6.2 | MIT OR Apache-2.0 | https://github.com/rusticata/asn1-rs.git |
 | async-channel | 1.9.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/async-channel |
@@ -94,7 +94,7 @@ by hand.
 | dtoa-short | 0.3.5 | MPL-2.0 | https://github.com/upsuper/dtoa-short |
 | dunce | 1.0.5 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://gitlab.com/kornelski/dunce |
 | either | 1.18.0 | MIT OR Apache-2.0 | https://github.com/rayon-rs/either |
-| email-encoding | 0.4.3 | MIT OR Apache-2.0 | https://github.com/lettre/email-encoding |
+| email-encoding | 0.4.4 | MIT OR Apache-2.0 | https://github.com/lettre/email-encoding |
 | email_address | 0.2.9 | MIT | https://github.com/johnstonskj/rust-email_address.git |
 | encoding_rs | 0.8.35 | (Apache-2.0 OR MIT) AND BSD-3-Clause | https://github.com/hsivonen/encoding_rs |
 | equivalent | 1.0.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |
@@ -173,7 +173,7 @@ by hand.
 | jobserver | 0.1.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/jobserver-rs |
 | jsonwebtoken | 9.3.1 | MIT | https://github.com/Keats/jsonwebtoken |
 | lazy_static | 1.5.0 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
-| lettre | 0.11.24 | MIT | https://github.com/lettre/lettre |
+| lettre | 0.11.26 | MIT | https://github.com/lettre/lettre |
 | libc | 0.2.189 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | libm | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys |
@@ -274,7 +274,7 @@ by hand.
 | serde | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
 | serde_cbor_2 | 0.13.0 | MIT OR Apache-2.0 | https://github.com/kanidm/cbor |
 | serde_core | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |
-| serde_json | 1.0.151 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |
 | serde_path_to_error | 0.1.20 | MIT OR Apache-2.0 | https://github.com/dtolnay/path-to-error |
 | serde_spanned | 0.6.9 | MIT OR Apache-2.0 | https://github.com/toml-rs/toml |
 | serde_urlencoded | 0.7.1 | MIT/Apache-2.0 | https://github.com/nox/serde_urlencoded |
@@ -291,6 +291,7 @@ by hand.
 | siphasher | 1.0.3 | MIT/Apache-2.0 | https://github.com/jedisct1/rust-siphash |
 | slab | 0.4.12 | MIT | https://github.com/tokio-rs/slab |
 | smallvec | 1.15.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-smallvec |
+| socket2 | 0.5.10 | MIT OR Apache-2.0 | https://github.com/rust-lang/socket2 |
 | socket2 | 0.6.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/socket2 |
 | spin | 0.9.9 | MIT | https://github.com/mvdnes/spin-rs.git |
 | spki | 0.7.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats/tree/master/spki |

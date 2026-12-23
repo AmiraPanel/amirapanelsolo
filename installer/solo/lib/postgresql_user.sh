@@ -46,21 +46,22 @@ install_postgresql_user() {
     log_step "Creating amira_pgadmin role..."
 
     local role_exists
-    role_exists=$(sudo -u postgres psql -p 5433 -tAc \
+    role_exists=$(sudo -u postgres psql -X -w -p 5433 -tAc \
         "SELECT 1 FROM pg_roles WHERE rolname='amira_pgadmin'" 2>/dev/null || echo "")
 
     if [[ "$role_exists" != "1" ]]; then
-        sudo -u postgres psql -p 5433 -c \
-            "CREATE ROLE amira_pgadmin WITH LOGIN PASSWORD '${PG_USER_ADMIN_PASSWORD}' CREATEDB CREATEROLE;" || {
+        # The password on standard input, never on a command line.
+        sudo -u postgres psql -X -w -q -v ON_ERROR_STOP=1 -p 5433 \
+            <<<"CREATE ROLE amira_pgadmin WITH LOGIN PASSWORD '${PG_USER_ADMIN_PASSWORD}' CREATEDB CREATEROLE;" || {
             log_error "Failed to create amira_pgadmin role"
             return 1
         }
         # Grant pg_read_all_stats so admin can query pg_database_size() for any database
-        sudo -u postgres psql -p 5433 -c "GRANT pg_read_all_stats TO amira_pgadmin;"
+        sudo -u postgres psql -X -w -p 5433 -c "GRANT pg_read_all_stats TO amira_pgadmin;"
         log_success "Created amira_pgadmin role"
     else
-        sudo -u postgres psql -p 5433 -c \
-            "ALTER ROLE amira_pgadmin WITH PASSWORD '${PG_USER_ADMIN_PASSWORD}';"
+        sudo -u postgres psql -X -w -q -v ON_ERROR_STOP=1 -p 5433 \
+            <<<"ALTER ROLE amira_pgadmin WITH PASSWORD '${PG_USER_ADMIN_PASSWORD}';"
         log_step "amira_pgadmin role already exists, password updated"
     fi
 
@@ -102,7 +103,7 @@ PGEOF
     save_credential "PG_USER_ADMIN_PASSWORD" "$PG_USER_ADMIN_PASSWORD"
 
     # Verify connection with md5 auth
-    PGPASSWORD="$PG_USER_ADMIN_PASSWORD" psql -h 127.0.0.1 -p 5433 -U amira_pgadmin -d postgres -c "SELECT 1;" &>/dev/null && \
+    PGPASSWORD="$PG_USER_ADMIN_PASSWORD" psql -X -w -h 127.0.0.1 -p 5433 -U amira_pgadmin -d postgres -c "SELECT 1;" &>/dev/null && \
         log_success "PostgreSQL 16 userdata instance installed and configured (port 5433)" || \
         log_warn "PostgreSQL userdata installed but connection test failed — check pg_hba.conf"
 }

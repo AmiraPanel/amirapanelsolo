@@ -268,7 +268,7 @@ pub fn encode_with_session(
 
 /// The `sid` of an (already verified) access token, if it has one. Tokens
 /// minted before this release and OAuth tokens have none.
-fn session_id_of(token: &str, secret: &str) -> Option<Uuid> {
+pub(crate) fn session_id_of(token: &str, secret: &str) -> Option<Uuid> {
     decode::<SessionClaim>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),

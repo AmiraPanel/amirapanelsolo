@@ -211,13 +211,31 @@ pub async fn resume_account_provisioning(
     plan: &Plan,
     paths: &PathsConfig,
 ) -> Result<Account, AppError> {
+    // In its own task, as the other status changes (see in_own_task): a
+    // dropped request does not release the account while root commands
+    // still set it up.
+    let (db, plan, paths) = (db.clone(), plan.clone(), paths.clone());
+    in_own_task(async move { resume_account_provisioning_owned(&db, account_id, &plan, &paths).await }).await
+}
+
+async fn resume_account_provisioning_owned(
+    db: &PgPool,
+    account_id: Uuid,
+    plan: &Plan,
+    paths: &PathsConfig,
+) -> Result<Account, AppError> {
+    // A status writer like the others: never at the same time as a
+    // deletion of the account (which accepts a provisioning one).
+    let _status = status_lock(account_id).await;
     let mut lock = db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 7419))")
         .bind(format!("account-provisioning:{account_id}"))
         .execute(&mut *lock)
         .await?;
 
-    let account = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1")
+    // NO KEY UPDATE: kept while the host is set up (nothing changes the row
+    // meanwhile) without making rows that refer to the account wait.
+    let account = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
         .bind(account_id)
         .fetch_optional(&mut *lock)
         .await?
@@ -492,6 +510,155 @@ async fn account_has_cleanup_blockers(
     .map_err(AppError::Database)
 }
 
+/// How saving a new account status ended.
+enum Saved {
+    /// Committed (acknowledged).
+    Done(Account),
+    /// The statement failed: rolled back, the stored status is the old one.
+    Refused(sqlx::Error),
+    /// The COMMIT was sent but not acknowledged: it may or may not have
+    /// happened (only a fresh read can tell).
+    Unknown(sqlx::Error),
+}
+
+/// Tests: the next [`save_status`] commits but reports the COMMIT as failed
+/// (an acknowledgement lost on the way back).
+#[cfg(test)]
+pub(crate) static TEST_LOSE_COMMIT_ACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tests: the next [`save_status`] fails its statement (as a refusing
+/// trigger would).
+#[cfg(test)]
+pub(crate) static TEST_REFUSE_SAVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+
+
+/// The lock every change of an account's status holds from before the host
+/// is touched until the outcome is settled (host put back included): two
+/// such changes of one account never interleave.
+async fn status_lock(id: Uuid) -> crate::services::local_lock::LocalLock {
+    crate::services::local_lock::hold("account-status", id).await
+}
+
+/// Write `status` in `tx` (which holds the account row) and commit.
+async fn save_status(mut tx: sqlx::Transaction<'_, sqlx::Postgres>, id: Uuid, status: &str) -> Saved {
+    let saved = sqlx::query_as::<_, Account>("UPDATE accounts SET status = $2, updated_at = NOW() WHERE id = $1 RETURNING *")
+        .bind(id)
+        .bind(status)
+        .fetch_one(&mut *tx)
+        .await;
+    #[cfg(test)]
+    let saved = if TEST_REFUSE_SAVE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        Err(sqlx::Error::Protocol("test: the status change was refused".to_owned()))
+    } else {
+        saved
+    };
+    let updated = match saved {
+        Ok(u) => u,
+        Err(e) => {
+            // Never committed; ended now (bounded) so its row lock goes.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), tx.rollback()).await;
+            return Saved::Refused(e);
+        }
+    };
+    match tx.commit().await {
+        #[cfg(test)]
+        Ok(()) if TEST_LOSE_COMMIT_ACK.swap(false, std::sync::atomic::Ordering::AcqRel) => {
+            Saved::Unknown(sqlx::Error::Protocol("test: the commit acknowledgement was lost".to_owned()))
+        }
+        Ok(()) => Saved::Done(updated),
+        Err(e) => Saved::Unknown(e),
+    }
+}
+
+/// The account's stored status, read fresh with its row lock (so a COMMIT
+/// still being finished is waited for), bounded. `None`: not known.
+async fn stored_status(db: &PgPool, id: Uuid) -> Option<Account> {
+    let read = async {
+        let mut tx = db.begin().await?;
+        let a = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1 FOR UPDATE").bind(id).fetch_optional(&mut *tx).await?;
+        tx.rollback().await?;
+        Ok::<_, sqlx::Error>(a)
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), read).await {
+        Ok(Ok(a)) => a,
+        Ok(Err(e)) => {
+            tracing::error!(account_id = %id, error = %e, "account status unknown after an unacknowledged commit");
+            None
+        }
+        Err(_) => {
+            tracing::error!(account_id = %id, "account status unknown after an unacknowledged commit (no answer in time)");
+            None
+        }
+    }
+}
+
+/// What the host does after a status change whose COMMIT was not
+/// acknowledged, from the status stored now (`None`: unknown).
+#[derive(Debug, PartialEq, Eq)]
+enum AfterUnknown {
+    /// It committed: carry on as after a commit.
+    Committed,
+    /// It did not: the host goes back to `before`.
+    Undo,
+    /// Not known, but the status was already the target (an unsuspension
+    /// of an active account): the host was not changed and stays as it is.
+    Keep,
+    /// Not known (or changed again by someone else): the host is left
+    /// suspended (or made suspended again) — never open while unsure.
+    Suspended,
+}
+
+fn after_unknown(target: &str, before: &str, stored: Option<&str>) -> AfterUnknown {
+    match stored {
+        Some(s) if s == target => AfterUnknown::Committed,
+        Some(s) if s == before => AfterUnknown::Undo,
+        None if target == "active" && before == "active" => AfterUnknown::Keep,
+        _ => AfterUnknown::Suspended,
+    }
+}
+
+/// Undo a host change after the database refused it: every step tried
+/// (every domain, the user, the reload) whatever failed before; the first
+/// error is returned.
+async fn undo_host_change(
+    paths: &PathsConfig,
+    system_username: Option<&str>,
+    domains: &[String],
+    suspended: bool,
+) -> Result<(), AppError> {
+    let mut first: Option<AppError> = None;
+    let mut keep = |r: Result<(), AppError>| {
+        if let Err(e) = r {
+            first.get_or_insert(e);
+        }
+    };
+    if suspended {
+        if let Some(username) = system_username {
+            keep(system_user::suspend_user(username).await);
+            crate::services::pm2::stop_for_suspension(username).await;
+        }
+        for domain in domains {
+            keep(nginx::suspend_server_block(paths, domain).await);
+        }
+    } else {
+        for domain in domains {
+            keep(nginx::unsuspend_server_block(paths, domain).await);
+        }
+        if let Some(username) = system_username {
+            keep(system_user::unsuspend_user(username).await);
+            crate::services::pm2::resume_after_suspension(username).await;
+        }
+    }
+    if !domains.is_empty() {
+        match nginx::test_nginx_config().await {
+            Ok(()) => keep(nginx::reload_nginx().await),
+            Err(e) => keep(Err(e)),
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 async fn set_host_suspended(
     paths: &PathsConfig,
     system_username: Option<&str>,
@@ -525,12 +692,28 @@ async fn set_host_suspended(
     Ok(())
 }
 
+/// Run a status change of an account in its own task, the caller waiting
+/// for it: a request dropped mid-way (browser gone, proxy timeout) cannot
+/// cut it off between changing the host and settling the outcome (putting
+/// the host back included), nor release the account's status lock early.
+async fn in_own_task<T: Send + 'static>(
+    work: impl std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+) -> Result<T, AppError> {
+    tokio::spawn(work).await.map_err(|e| AppError::Internal(format!("account status task failed: {e}")))?
+}
+
 /// Suspend an account and all of its Nginx server blocks.
-pub async fn suspend_account(
+pub async fn suspend_account(db: &PgPool, id: Uuid, paths: &PathsConfig) -> Result<SuspendOutcome, AppError> {
+    let (db, paths) = (db.clone(), paths.clone());
+    in_own_task(async move { suspend_account_owned(&db, id, &paths).await }).await
+}
+
+async fn suspend_account_owned(
     db: &PgPool,
     id: Uuid,
     paths: &PathsConfig,
 ) -> Result<SuspendOutcome, AppError> {
+    let _status = status_lock(id).await;
     let mut tx = db.begin().await?;
     let account = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1 FOR UPDATE")
         .bind(id)
@@ -557,8 +740,10 @@ pub async fn suspend_account(
         set_host_suspended(paths, account.system_username.as_deref(), &domains, true).await
     {
         if account.status == "active" {
+            // Every step tried (undo_host_change), not stopped at the first
+            // that fails.
             if let Err(rollback_error) =
-                set_host_suspended(paths, account.system_username.as_deref(), &domains, false).await
+                undo_host_change(paths, account.system_username.as_deref(), &domains, false).await
             {
                 tracing::error!(error = %rollback_error, account_id = %id, "Failed to roll back account suspension");
             }
@@ -566,13 +751,51 @@ pub async fn suspend_account(
         return Err(error);
     }
 
-    let updated = sqlx::query_as::<_, Account>(
-        "UPDATE accounts SET status = 'suspended', updated_at = NOW() WHERE id = $1 RETURNING *",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    // The database step can fail now that the host is suspended (a
+    // database trigger refusing, a deadlock): the host goes back as it was,
+    // never suspended while the panel says active.
+    // A COMMIT whose acknowledgement is lost is resolved from the status
+    // stored now (fresh locked read): the host follows it, never the old
+    // status blindly; unknown leaves the host suspended.
+    let updated = match save_status(tx, id, "suspended").await {
+        Saved::Done(u) => u,
+        Saved::Refused(e) => {
+            if account.status == "active" {
+                if let Err(rollback_error) =
+                    undo_host_change(paths, account.system_username.as_deref(), &domains, false).await
+                {
+                    tracing::error!(error = %rollback_error, account_id = %id, "Failed to undo the host suspension after the database refused it");
+                }
+            }
+            return Err(e.into());
+        }
+        Saved::Unknown(e) => {
+            // The commit may have happened: MiraMail grants follow either way.
+            crate::services::dovecot::mailbox_grants_follow(db);
+            let stored = stored_status(db, id).await;
+            match after_unknown("suspended", &account.status, stored.as_ref().map(|a| a.status.as_str())) {
+                AfterUnknown::Committed => stored.ok_or_else(|| AppError::from(e))?,
+                AfterUnknown::Undo => {
+                    if account.status == "active" {
+                        if let Err(rollback_error) =
+                            undo_host_change(paths, account.system_username.as_deref(), &domains, false).await
+                        {
+                            tracing::error!(error = %rollback_error, account_id = %id, "Failed to undo the host suspension (not committed)");
+                        }
+                    }
+                    return Err(e.into());
+                }
+                AfterUnknown::Keep | AfterUnknown::Suspended => {
+                    tracing::error!(account_id = %id, "account suspension outcome unknown: the host stays suspended");
+                    return Err(e.into());
+                }
+            }
+        }
+    };
+    // MiraMail grants (Solo Full) of the account's mailboxes ended in that
+    // commit (database trigger): the grants file follows now (nothing on a
+    // server never paired). No Dovecot users rebuild runs here to do it.
+    crate::services::dovecot::mailbox_grants_follow(db);
     let still_running = apply_status_to_services(db, id, true, paths).await;
     // What could not be stopped is said, not retried.
     crate::services::audit::log_action(
@@ -736,12 +959,18 @@ async fn php_pools_start(db: &PgPool, id: Uuid, username: &str) {
     }
 }
 
-/// Unsuspend an account.
-pub async fn unsuspend_account(
+/// Unsuspend an account (in its own task, as [`suspend_account`]).
+pub async fn unsuspend_account(db: &PgPool, id: Uuid, paths: &PathsConfig) -> Result<Account, AppError> {
+    let (db, paths) = (db.clone(), paths.clone());
+    in_own_task(async move { unsuspend_account_owned(&db, id, &paths).await }).await
+}
+
+async fn unsuspend_account_owned(
     db: &PgPool,
     id: Uuid,
     paths: &PathsConfig,
 ) -> Result<Account, AppError> {
+    let _status = status_lock(id).await;
     let mut tx = db.begin().await?;
     let account = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1 FOR UPDATE")
         .bind(id)
@@ -766,7 +995,7 @@ pub async fn unsuspend_account(
     {
         if account.status == "suspended" {
             if let Err(rollback_error) =
-                set_host_suspended(paths, account.system_username.as_deref(), &domains, true).await
+                undo_host_change(paths, account.system_username.as_deref(), &domains, true).await
             {
                 tracing::error!(error = %rollback_error, account_id = %id, "Failed to roll back account unsuspension");
             }
@@ -774,13 +1003,40 @@ pub async fn unsuspend_account(
         return Err(error);
     }
 
-    let updated = sqlx::query_as::<_, Account>(
-        "UPDATE accounts SET status = 'active', updated_at = NOW() WHERE id = $1 RETURNING *",
-    )
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    // As in suspend_account: a database step that fails puts the host
+    // back; an unacknowledged COMMIT is resolved from the stored status
+    // (unknown: suspended again — never open while unsure).
+    let updated = match save_status(tx, id, "active").await {
+        Saved::Done(u) => u,
+        Saved::Refused(e) => {
+            if account.status == "suspended" {
+                if let Err(rollback_error) =
+                    undo_host_change(paths, account.system_username.as_deref(), &domains, true).await
+                {
+                    tracing::error!(error = %rollback_error, account_id = %id, "Failed to undo the host unsuspension after the database refused it");
+                }
+            }
+            return Err(e.into());
+        }
+        Saved::Unknown(e) => {
+            let stored = stored_status(db, id).await;
+            match after_unknown("active", &account.status, stored.as_ref().map(|a| a.status.as_str())) {
+                AfterUnknown::Committed => stored.ok_or_else(|| AppError::from(e))?,
+                AfterUnknown::Keep => {
+                    tracing::error!(account_id = %id, "account unsuspension outcome unknown: the account was active, the host is left as it is");
+                    return Err(e.into());
+                }
+                AfterUnknown::Undo | AfterUnknown::Suspended => {
+                    if let Err(rollback_error) =
+                        undo_host_change(paths, account.system_username.as_deref(), &domains, true).await
+                    {
+                        tracing::error!(error = %rollback_error, account_id = %id, "Failed to suspend the host again (unsuspension not committed or unknown)");
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+    };
     let _ = apply_status_to_services(db, id, false, paths).await;
     Ok(updated)
 }
@@ -820,7 +1076,8 @@ pub async fn check_id_prefixes(db: PgPool) {
         .await;
 }
 
-/// Delete an account and all associated resources.
+/// Delete an account and all associated resources (in its own task, as
+/// [`suspend_account`]).
 pub async fn delete_account(
     db: &PgPool,
     id: Uuid,
@@ -830,6 +1087,24 @@ pub async fn delete_account(
     http_client: Option<&reqwest::Client>,
     encryption_key: Option<&[u8; 32]>,
 ) -> Result<(), AppError> {
+    let (db, paths) = (db.clone(), paths.clone());
+    let (ssl, dns, http, key) = (ssl_config.cloned(), dns_config.cloned(), http_client.cloned(), encryption_key.copied());
+    in_own_task(async move {
+        delete_account_owned(&db, id, &paths, ssl.as_ref(), dns.as_ref(), http.as_ref(), key.as_ref()).await
+    })
+    .await
+}
+
+async fn delete_account_owned(
+    db: &PgPool,
+    id: Uuid,
+    paths: &PathsConfig,
+    ssl_config: Option<&SslConfig>,
+    dns_config: Option<&DnsConfig>,
+    http_client: Option<&reqwest::Client>,
+    encryption_key: Option<&[u8; 32]>,
+) -> Result<(), AppError> {
+    let _status = status_lock(id).await;
     let mut transition = db.begin().await?;
     let account = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1 FOR UPDATE")
         .bind(id)
@@ -848,10 +1123,22 @@ pub async fn delete_account(
         .bind(id)
         .execute(&mut *transition)
         .await?;
-    transition.commit().await?;
+    let committed = transition.commit().await;
+    // MiraMail grants (Solo Full) of the account's mailboxes ended in that
+    // commit (database trigger), or may have when the commit's outcome is
+    // unknown: the grants file follows now (nothing on a server never
+    // paired). No Dovecot users rebuild runs here to do it.
+    crate::services::dovecot::mailbox_grants_follow(db);
+    committed?;
 
     let mut tx = db.begin().await?;
-    let account = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1 FOR UPDATE")
+    // NO KEY UPDATE, not UPDATE: this transaction stays open while the
+    // domains are deleted on other connections; a row inserted meanwhile
+    // that refers to the account (its foreign key takes KEY SHARE) must not
+    // wait for it, or that insert, holding a domain row, and the domain's
+    // deletion would wait for each other where PostgreSQL cannot see it.
+    // What appears meanwhile is found again once the domains are gone.
+    let account = sqlx::query_as::<_, Account>("SELECT * FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?
@@ -883,6 +1170,20 @@ pub async fn delete_account(
             true,
         )
         .await?;
+    }
+    // No more work on other connections: the row is taken for real now
+    // (UPDATE), which waits for any insert still referring to the account
+    // and keeps new ones out. What came meanwhile — a domain included —
+    // refuses the deletion BEFORE anything of the host is removed.
+    sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
+    let domains_left: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM domains WHERE account_id = $1)")
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if domains_left || account_has_cleanup_blockers(&mut tx, id).await? {
+        return Err(AppError::Conflict(
+            "New account resources appeared while the account was being deleted; remove them and retry".to_owned(),
+        ));
     }
     if let Some(username) = account.system_username.as_deref() {
         for version in nginx::PHP_VERSIONS {
@@ -924,4 +1225,28 @@ pub async fn delete_account(
         .await?;
     tx.commit().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod status_outcome_tests {
+    use super::{after_unknown, AfterUnknown};
+
+    #[test]
+    fn an_unacknowledged_commit_follows_the_stored_status() {
+        // Suspending.
+        assert_eq!(after_unknown("suspended", "active", Some("suspended")), AfterUnknown::Committed);
+        assert_eq!(after_unknown("suspended", "active", Some("active")), AfterUnknown::Undo);
+        assert_eq!(after_unknown("suspended", "active", None), AfterUnknown::Suspended);
+        assert_eq!(after_unknown("suspended", "active", Some("deleting")), AfterUnknown::Suspended);
+        // Unsuspending.
+        assert_eq!(after_unknown("active", "suspended", Some("active")), AfterUnknown::Committed);
+        assert_eq!(after_unknown("active", "suspended", Some("suspended")), AfterUnknown::Undo);
+        assert_eq!(after_unknown("active", "suspended", None), AfterUnknown::Suspended);
+        // Unsuspending an account already active (a retry, an undo): the
+        // host was not changed; unknown leaves it as it is.
+        assert_eq!(after_unknown("active", "active", None), AfterUnknown::Keep);
+        assert_eq!(after_unknown("active", "active", Some("active")), AfterUnknown::Committed);
+        assert_eq!(after_unknown("active", "active", Some("deleting")), AfterUnknown::Suspended);
+        assert_eq!(after_unknown("suspended", "suspended", None), AfterUnknown::Suspended);
+    }
 }

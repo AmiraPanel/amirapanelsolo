@@ -660,6 +660,9 @@ async fn managed_apps(db: &PgPool) -> Result<Vec<ManagedApp>, AppError> {
     .await?)
 }
 
+
+
+
 /// Create the protection (and its bypass app).
 pub async fn protect(
     db: &PgPool,
@@ -1228,6 +1231,7 @@ pub async fn verify_request(
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     fn req() -> AccessRequest {

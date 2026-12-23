@@ -101,7 +101,7 @@ class ApiClient {
 		return this.accessToken;
 	}
 
-	private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+	private async request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
 		const headers: Record<string, string> = {
 			'Content-Type': 'application/json'
 		};
@@ -114,7 +114,8 @@ class ApiClient {
 			method,
 			headers,
 			body: body !== undefined ? JSON.stringify(body) : undefined,
-			credentials: 'same-origin'
+			credentials: 'same-origin',
+			signal
 		});
 
 		// Try refresh if 401
@@ -126,7 +127,8 @@ class ApiClient {
 					method,
 					headers,
 					body: body !== undefined ? JSON.stringify(body) : undefined,
-					credentials: 'same-origin'
+					credentials: 'same-origin',
+					signal
 				});
 			}
 		}
@@ -235,7 +237,8 @@ class ApiClient {
 	}
 
 	get = <T>(path: string) => this.request<T>('GET', path);
-	post = <T>(path: string, body?: unknown) => this.request<T>('POST', path, body);
+	/** `signal` stops the request (a dialog closed while it was on its way). */
+	post = <T>(path: string, body?: unknown, opts: { signal?: AbortSignal } = {}) => this.request<T>('POST', path, body, opts.signal);
 	put = <T>(path: string, body?: unknown) => this.request<T>('PUT', path, body);
 	del = <T>(path: string, body?: unknown) => this.request<T>('DELETE', path, body);
 

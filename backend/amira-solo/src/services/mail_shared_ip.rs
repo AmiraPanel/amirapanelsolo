@@ -509,7 +509,18 @@ pub async fn record(db: &PgPool, text: &str) -> Result<(), AppError> {
         .await?
         .into_iter()
         .collect();
-    let seen: Vec<Observation> = text.lines().filter_map(|l| observe(l, &mailboxes, now)).collect();
+    // The paired MiraMail peer signs in for many mailboxes from one address,
+    // and each grant that ended fails once: never a shared address to ban.
+    let peer = crate::services::mail_login_guard::uncounted_nets(db).await;
+    let seen: Vec<Observation> = text
+        .lines()
+        .filter_map(|l| observe(l, &mailboxes, now))
+        .filter(|o| !crate::services::mail_login_guard::uncounted(&peer, &o.ip))
+        // The link's own check sign-ins (the exchange's equal-time login for
+        // a mailbox that cannot sign in, the passdb check): the exchange
+        // counts those attempts itself, per address and per mailbox.
+        .filter(|o| !crate::services::mail_login_guard::link_check_user(&o.user))
+        .collect();
     if seen.is_empty() {
         return Ok(());
     }

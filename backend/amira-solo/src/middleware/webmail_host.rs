@@ -184,7 +184,8 @@ async fn load_names(db: &PgPool) -> Result<Names, sqlx::Error> {
     Ok(names)
 }
 
-async fn current_names(db: &PgPool) -> Names {
+
+pub(crate) async fn current_names(db: &PgPool) -> Names {
     {
         let c = cache().read().await;
         if c.at.is_some_and(|t| t.elapsed() < REFRESH) {

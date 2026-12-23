@@ -201,10 +201,14 @@ _dbc_drop_pma_storage() {
     db="$("${my[@]}" -N -B -e "SELECT DISTINCT table_schema FROM information_schema.tables \
           WHERE table_schema IN ('phpmyadmin','pmadb') AND table_name = 'pma__bookmark'" 2>/dev/null | head -1)"
     if [[ -n "$db" ]]; then
-        local tracked=""
-        tracked="$(sudo -u postgres psql -t -A amira_solo \
-            -c "SELECT 1 FROM databases WHERE name = '${db}' LIMIT 1" 2>/dev/null || true)"
-        if [[ -z "$tracked" ]]; then
+        # As the panel's role (install.sh / upgrade.sh: panel_psql), never
+        # as postgres. Not asked (no panel_psql), or no answer: kept.
+        local tracked="unknown"
+        if declare -F panel_psql >/dev/null; then
+            tracked="$(panel_psql -q -t -A -c "SELECT 'yes' FROM public.databases WHERE name = '${db}' LIMIT 1" 2>/dev/null)" \
+                && [[ -z "$tracked" ]] && tracked="no"
+        fi
+        if [[ "$tracked" == "no" ]]; then
             if "${my[@]}" -e "DROP DATABASE \`${db}\`" >/dev/null 2>&1; then
                 _dbc_log "dropped phpMyAdmin configuration storage database '${db}'"
             else

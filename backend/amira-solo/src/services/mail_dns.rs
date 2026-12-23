@@ -223,7 +223,7 @@ pub fn mx_candidates(myhostname: Option<&str>, panel_hostname: Option<&str>) -> 
 /// name ([`nat_mail_host`]); otherwise the first candidate that resolves to
 /// this server (an MX at a name that points elsewhere sends the domain's mail
 /// to another machine), else the first candidate.
-async fn mail_host(state: &Arc<AppState>) -> String {
+pub(crate) async fn mail_host(state: &Arc<AppState>) -> String {
     let panel = panel_hostname(state).await;
     let candidates = mx_candidates(postfix_myhostname().await.as_deref(), panel.as_deref());
     let addrs = crate::services::acme_dns_check::ServerAddrs::discover(state.config.dns.as_ref()).await;

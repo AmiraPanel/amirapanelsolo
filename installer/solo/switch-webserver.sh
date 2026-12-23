@@ -453,13 +453,50 @@ sw_mktemp() {
 # session holds it; ending that session releases it.
 SW_MAINT_KEY="1095584082, 1"
 SW_MAINT_APP="amira-switch-maintenance"
-sw_hook_maint_session() { exec sudo -u postgres psql -X -q -At -d amira_solo -v ON_ERROR_STOP=1; }
+# The panel's database as the panel's role: a login of that role with its
+# own password, never a postgres session (a superuser session keeps its
+# rights under any role it switches to). lib/panel-db.py reads solo.toml's
+# [database] url as the panel reads it (sqlx) and starts psql with it in the
+# environment only (no password on a command line, nothing read as a
+# connection string, no password file). When solo.toml cannot be used
+# (missing, a link, empty, cut short or not valid: a switch killed while it
+# was being put back), the copy in this switch's snapshot (root's own,
+# named in root's journal; its path resolved here, as /root may be a link).
+# psql runs neither as root nor as the panel user, but as an account of its
+# own (SW_DB_CLIENT: no login, no home folder, no password file): the
+# switch stops every process of the panel user while it works
+# (sw_freeze_panel_user), and whatever the server answers, psql holds no
+# rights of root's. Started by root, the helper connects only to the panel's
+# own database (amira_solo in the main cluster); solo.toml gives the role
+# and its password only. Saved rows are never read as psql commands
+# (sw_hook_db_save, sw_hook_db_restore).
+# sw_panel_exec REPLACES the calling shell with psql (the maintenance
+# session is then the very process sw_maint_take started); sw_panel_psql
+# runs it in a subshell. Options of psql in "$@".
+SW_DB_CLIENT="amira-dbclient"
+sw_db_client_ready() {
+    getent passwd "$SW_DB_CLIENT" >/dev/null 2>&1 && return 0
+    useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group "$SW_DB_CLIENT" >/dev/null 2>&1
+    getent passwd "$SW_DB_CLIENT" >/dev/null 2>&1 || { echo "the system user ${SW_DB_CLIENT} could not be made" >&2; return 1; }
+}
+sw_panel_exec() {
+    local toml="${AMIRA_HOME_DEFAULT}/config/solo.toml" snap
+    sw_db_client_ready || return 1
+    local -a src=(--toml "$toml")
+    snap="$(journal_get snap)"
+    if [[ -n "$snap" && -f "$snap/files.tar" ]] && snap="$(realpath -e -- "$snap/files.tar")"; then
+        src+=(--toml-tar "$snap" "${toml#/}")
+    fi
+    exec /usr/bin/python3 -I "$SCRIPT_DIR/lib/panel-db.py" run "$SW_DB_CLIENT" "${src[@]}" -- psql -X -w "$@"
+}
+sw_panel_psql() { ( sw_panel_exec "$@" ); }
+sw_hook_maint_session() { sw_panel_exec -q -At -v ON_ERROR_STOP=1; }
 # Sessions of an earlier switch that still hold the lock. Only one switch
 # runs at a time (this one holds the switch lock), so every such session is
 # an orphan: ended here, which releases its lock.
 sw_hook_maint_orphans() {
-    sudo -u postgres psql -X -q -At -d amira_solo -c \
-        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '${SW_MAINT_APP}' AND pid <> pg_backend_pid()" >/dev/null
+    ( sw_panel_psql -q -At -c \
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = '${SW_MAINT_APP}' AND pid <> pg_backend_pid()" >/dev/null )
 }
 # The session lives exactly as long as this script:
 # psql reads its commands from a pipe whose writer waits while this shell
@@ -478,8 +515,18 @@ sw_maint_take() {
         # (\echo as an argument: in the format, printf read "\e" as an ESC
         # character — psql got "<ESC>cho …", a syntax error, and no switch
         # could take the lock.)
-        printf "SET application_name = '%s';\nSET lock_timeout = '120s';\nSELECT pg_advisory_lock(%s);\n%s\n" "$SW_MAINT_APP" "$SW_MAINT_KEY" '\echo amira-maintenance-locked'
-        while kill -0 "$parent" 2>/dev/null && [[ ! -e "$SW_MAINT_STOP" ]]; do /usr/bin/sleep 1; done
+        # client_connection_check_interval: a session whose psql is gone
+        # leaves PostgreSQL's lock queue within a second (it would wait
+        # there for the lock otherwise, and every change of the panel would
+        # be refused meanwhile).
+        printf "SET application_name = '%s';\nSET client_connection_check_interval = '1s';\nSET lock_timeout = '120s';\nSELECT pg_advisory_lock(%s);\n%s\n" "$SW_MAINT_APP" "$SW_MAINT_KEY" '\echo amira-maintenance-locked'
+        # An empty line each second (psql skips it): when psql has ended
+        # (it could not connect, or the lock was refused) the write fails
+        # and this ends too, so sw_maint_take sees it at once.
+        while kill -0 "$parent" 2>/dev/null && [[ ! -e "$SW_MAINT_STOP" ]]; do
+            /usr/bin/sleep 1
+            printf '\n' 2>/dev/null || break
+        done
     } | sw_hook_maint_session ) 9>&- 7>&- < /dev/null > "$out" 2>&1 &
     SW_MAINT_PID=$!
     for i in $(seq 1 1300); do
@@ -494,9 +541,13 @@ sw_maint_take() {
 sw_maint_release() {
     [[ -n "${SW_MAINT_PID:-}" ]] || return 0
     [[ -n "${SW_MAINT_STOP:-}" ]] && : > "$SW_MAINT_STOP" 2>/dev/null
-    pkill -TERM -P "$SW_MAINT_PID" 2>/dev/null; kill -TERM "$SW_MAINT_PID" 2>/dev/null
+    # The whole tree: the pipe's writer, its sleep and psql.
+    sw_kill_tree TERM "$SW_MAINT_PID"
     wait "$SW_MAINT_PID" 2>/dev/null
     SW_MAINT_PID=""
+    # Its session on the server too, should it still wait for the lock
+    # (only one switch runs at a time: every such session is this one's).
+    sw_hook_maint_orphans 2>/dev/null || true
 }
 
 # sw_freeze_panel_user / sw_thaw_panel_user: stop every process of the panel
@@ -1051,7 +1102,7 @@ server_on() {
 sw_log() { echo "[$1] ${*:2}"; }
 # As the panel's role, never as the postgres superuser: the database is
 # amira_solo's, and what its owner defines runs with that owner's rights.
-sw_hook_psql() { sudo -u postgres env PGOPTIONS="-c role=amira_solo -c search_path=pg_catalog,public" psql -At -F $'\t' -d amira_solo "$@"; }
+sw_hook_psql() { sw_panel_psql -At -F $'\t' "$@"; }
 
 # "domain<TAB>t|f<TAB>php|proxy"
 sw_hook_sites() {
@@ -1246,7 +1297,41 @@ sw_hook_panel_host() {
 }
 
 # Table web_proxy_sites (which sites are proxies): the conversion writes it.
-sw_hook_db_save() { sw_hook_psql -c "COPY web_proxy_sites TO STDOUT" > "$1/web_proxy_sites.copy"; }
+# Saved as COPY text, and kept only when it is that and nothing else:
+# lines of fields (tab between them) in which every backslash starts an
+# escape PostgreSQL writes (\\ \b \f \n \r \t \v, octal, hex, a field \N),
+# all with as many fields, UTF-8, no NUL, the last line ended.
+sw_copy_text_ok() { # <file>
+    /usr/bin/python3 -I - "$1" <<'PY'
+import re, sys
+field = r"(?:\\N|(?:[^\\\t\n\r\x00]|\\[\\bfnrtv]|\\[0-7]{1,3}|\\x[0-9A-Fa-f]{1,2})*)"
+line_re = re.compile(field + r"(?:\t" + field + r")*")
+try:
+    with open(sys.argv[1], "rb") as f:
+        data = f.read((64 << 20) + 1)
+    text = data.decode("utf-8")
+except (OSError, UnicodeError):
+    sys.exit(1)
+if len(data) > 64 << 20 or (text and not text.endswith("\n")):
+    sys.exit(1)
+width = None
+for line in text.split("\n")[:-1]:
+    if line_re.fullmatch(line) is None:
+        sys.exit(1)
+    n = line.count("\t") + 1
+    if width is None:
+        width = n
+    elif n != width:
+        sys.exit(1)
+PY
+}
+sw_hook_db_save() {
+    sw_hook_psql -c "COPY web_proxy_sites TO STDOUT" > "$1/web_proxy_sites.copy" || return 1
+    sw_copy_text_ok "$1/web_proxy_sites.copy" && return 0
+    rm -f -- "$1/web_proxy_sites.copy"
+    echo "table web_proxy_sites: the database's answer is not COPY text data" >&2
+    return 1
+}
 # Only the rows of the domains the snapshot knows go back; a domain made
 # after the snapshot keeps its row. (The panel refuses changes while a
 # switch holds the lock; this is the second line of defence.)
@@ -1255,7 +1340,11 @@ sw_hook_db_restore() {
     local list
     list="$(cut -f1 "$1/sites.tsv" 2>/dev/null | grep -E '^[a-z0-9.-]+$' | sed "s/.*/'&'/" | paste -sd, -)"
     [[ -n "$list" ]] || list="''"
-    { echo "BEGIN; DELETE FROM web_proxy_sites WHERE domain IN (${list}); COPY web_proxy_sites FROM STDIN;"; cat "$1/web_proxy_sites.copy"; printf '\\.\nCOMMIT;\n'; } | sw_hook_psql -q -v ON_ERROR_STOP=1 >/dev/null
+    sw_copy_text_ok "$1/web_proxy_sites.copy" || { echo "$1/web_proxy_sites.copy is not COPY text data" >&2; return 1; }
+    # One transaction; the rows go in on psql's data path (\copy … FROM
+    # pstdin), never through its command parser.
+    sw_hook_psql -q -1 -v ON_ERROR_STOP=1 -c "DELETE FROM web_proxy_sites WHERE domain IN (${list})" \
+        -c '\copy web_proxy_sites FROM pstdin' < "$1/web_proxy_sites.copy" >/dev/null
 }
 
 # "domain<TAB>pattern" of every active regular-expression redirect.

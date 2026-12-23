@@ -45,6 +45,10 @@ const MAX_READ: u64 = 64 * 1024 * 1024;
 const FIRST_READ: u64 = 4 * 1024 * 1024;
 const POS_KEY: &str = "mail_login_guard_pos";
 const LOCK_MODES: &[&str] = &["known_ips", "webmail_only"];
+/// How the reason of a lock this guard sets begins. Locks with another
+/// reason are an admin's; the MiraMail link (Solo Full) holds a mailbox's
+/// grants only for an admin's lock, never for an automatic one.
+pub const AUTO_LOCK_REASON_PREFIX: &str = "Automatic:";
 /// The Dovecot master user the webmail logs in with (`<mailbox>*amira-webmail`).
 const WEBMAIL_MASTER_SUFFIX: char = '*';
 
@@ -283,14 +287,39 @@ fn hour_of(t: DateTime<Utc>) -> DateTime<Utc> {
 type Failures = HashMap<(String, DateTime<Utc>), (i32, HashSet<String>)>;
 type Logins = HashMap<(String, String), (String, DateTime<Utc>, DateTime<Utc>, i32)>;
 
+
+pub(crate) async fn uncounted_nets(_db: &PgPool) -> Vec<ipnetwork::IpNetwork> {
+    Vec::new()
+}
+
+
+pub(crate) fn link_check_user(_user: &str) -> bool {
+    false
+}
+
+/// Whether `ip` (as the log writes it) is inside one of `nets`.
+pub(crate) fn uncounted(nets: &[ipnetwork::IpNetwork], ip: &str) -> bool {
+    !nets.is_empty()
+        && ip
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|a| nets.iter().any(|n| n.contains(a.to_canonical())))
+}
+
 /// Failed logins per (mailbox, hour) and logins per (mailbox, IP) of the
-/// mailboxes in `mailboxes`.
-fn tally(text: &str, mailboxes: &HashSet<String>, now: DateTime<Utc>) -> (Failures, Logins) {
+/// mailboxes in `mailboxes`; failures from `uncounted_from` are left out.
+fn tally(
+    text: &str,
+    mailboxes: &HashSet<String>,
+    now: DateTime<Utc>,
+    uncounted_from: &[ipnetwork::IpNetwork],
+) -> (Failures, Logins) {
     let mut failures: Failures = HashMap::new();
     let mut logins: Logins = HashMap::new();
     for line in text.lines() {
         match parse_line(line, now) {
-            Some(Event::Failed { user, ip, attempts, at }) if mailboxes.contains(&user) => {
+            Some(Event::Failed { user, ip, attempts, at })
+                if mailboxes.contains(&user) && !uncounted(uncounted_from, &ip) =>
+            {
                 let e = failures.entry((user, hour_of(at))).or_default();
                 e.0 += attempts;
                 if e.1.len() < 500 {
@@ -316,7 +345,8 @@ async fn record(db: &PgPool, text: &str) -> Result<(), AppError> {
         .await?
         .into_iter()
         .collect();
-    let (failures, logins) = tally(text, &mailboxes, Utc::now());
+    let uncounted_from = uncounted_nets(db).await;
+    let (failures, logins) = tally(text, &mailboxes, Utc::now(), &uncounted_from);
     for ((email, hour), (count, ips)) in failures {
         let ips: Vec<String> = ips.into_iter().collect();
         sqlx::query(
@@ -397,6 +427,37 @@ fn candidates(email: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     out.retain(|c| seen.insert(c.clone()));
     out
+}
+
+/// Whether `password` matches a mailbox's stored hash: `Some(true)` /
+/// `Some(false)` when the panel could check it (bcrypt, SHA-512-CRYPT,
+/// SHA-256-CRYPT, in a form the libraries take), `None` when it cannot
+/// tell: another scheme, or a hash Dovecot (libxcrypt) takes but the
+/// libraries refuse as a format (e.g. `$6$rounds=` below 1000, bcrypt with
+/// non-canonical last bits from an import). CPU-bound (bcrypt): call from
+/// a blocking thread.
+pub(crate) fn stored_password_matches(password: &str, hash: &str) -> Option<bool> {
+    let bare = hash
+        .trim_start_matches("{BLF-CRYPT}")
+        .trim_start_matches("{SHA512-CRYPT}")
+        .trim_start_matches("{SHA256-CRYPT}")
+        .trim_start_matches("{CRYPT}");
+    // sha-crypt does not export its error type in this build: a mismatch
+    // is told from a format or parameter error by its Debug name.
+    let crypt = |r: Result<(), _>| match r {
+        Ok(()) => Some(true),
+        Err(e) if format!("{e:?}") == "HashMismatch" => Some(false),
+        Err(_) => None,
+    };
+    if bare.starts_with("$2") {
+        bcrypt::verify(password, bare).ok()
+    } else if bare.starts_with("$6$") {
+        crypt(sha_crypt::sha512_check(password, bare))
+    } else if bare.starts_with("$5$") {
+        crypt(sha_crypt::sha256_check(password, bare))
+    } else {
+        None
+    }
 }
 
 fn verify(password: &str, hash: &str) -> bool {
@@ -506,9 +567,21 @@ pub async fn set_lock(
     .bind(mode.and(until))
     .bind(mode.map(|_| reason))
     .execute(db)
-    .await?;
+    .await;
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            // Committed or not, unknown: grants an admin's lock ends follow.
+            crate::services::dovecot::mailbox_grants_follow(db);
+            return Err(e.into());
+        }
+    };
     if r.rows_affected() == 0 {
         return Err(AppError::NotFound);
+    }
+    if email_config.is_none() {
+        // No Dovecot rebuild to carry it: MiraMail grants follow here.
+        crate::services::dovecot::mailbox_grants_follow(db);
     }
     rebuild_dovecot(db, email_config).await
 }
@@ -625,6 +698,24 @@ pub async fn detail(db: &PgPool, email_id: Uuid) -> Result<MailboxDetail, AppErr
 
 // ── Detection ───────────────────────────────────────────────────────
 
+/// Lock a mailbox to its known IPs for `hours` — only when no lock is in
+/// force when the row is written: a lock an admin set meanwhile (after
+/// [`detect`] looked) is never replaced. `true`: this lock was set.
+pub(crate) async fn auto_lock(db: &PgPool, id: Uuid, hours: i64, reason: &str) -> Result<bool, AppError> {
+    Ok(sqlx::query(
+        "UPDATE email_accounts SET login_lock = 'known_ips', login_lock_until = NOW() + make_interval(hours => $2::int), \
+                login_lock_reason = $3 \
+         WHERE id = $1 AND (login_lock IS NULL OR (login_lock_until IS NOT NULL AND login_lock_until <= NOW()))",
+    )
+    .bind(id)
+    .bind(i32::try_from(hours).unwrap_or(24))
+    .bind(reason)
+    .execute(db)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 fn should_lock(auto_lock: &str, weak: Option<bool>) -> bool {
     match auto_lock {
         "always" => true,
@@ -659,21 +750,14 @@ async fn detect(db: &PgPool, email_config: Option<&EmailConfig>) -> Result<(), A
         .bind(id)
         .fetch_one(db)
         .await?;
-        let locked = should_lock(&s.auto_lock, weak) && !already_locked && email_config.is_some();
-        if locked {
+        let mut locked = false;
+        if should_lock(&s.auto_lock, weak) && !already_locked && email_config.is_some() {
             let reason = format!(
-                "Automatic: {failures} failed logins from {ips} IPs{}",
+                "{AUTO_LOCK_REASON_PREFIX} {failures} failed logins from {ips} IPs{}",
                 if weak == Some(true) { " on a weak password" } else { "" }
             );
-            sqlx::query(
-                "UPDATE email_accounts SET login_lock = 'known_ips', login_lock_until = NOW() + make_interval(hours => $2::int), login_lock_reason = $3 WHERE id = $1",
-            )
-            .bind(id)
-            .bind(i32::try_from(s.lock_hours).unwrap_or(24))
-            .bind(&reason)
-            .execute(db)
-            .await?;
-            relock = true;
+            locked = auto_lock(db, id, s.lock_hours, &reason).await?;
+            relock |= locked;
         }
         let mut message = format!(
             "Password guessing on {email}: {failures} failed logins from {ips} different IPs in the last hour or two."
@@ -718,8 +802,11 @@ async fn detect(db: &PgPool, email_config: Option<&EmailConfig>) -> Result<(), A
 
     // Locks that ran out.
     let expired = sqlx::query(
+        // Rows locked in address order first (the order every multi-mailbox
+        // change takes: the link's triggers end grants per mailbox).
         "UPDATE email_accounts SET login_lock = NULL, login_lock_until = NULL, login_lock_reason = NULL \
-         WHERE login_lock IS NOT NULL AND login_lock_until <= NOW()",
+         WHERE id IN (SELECT id FROM email_accounts WHERE login_lock IS NOT NULL AND login_lock_until <= NOW() \
+                      ORDER BY lower(email) FOR UPDATE)",
     )
     .execute(db)
     .await?
@@ -810,17 +897,48 @@ mod tests {
     }
 
     #[test]
+    fn hash_formats_the_libraries_refuse_are_cannot_tell() {
+        // Dovecot (libxcrypt) takes these; the panel cannot check them, so
+        // it must not call a right password wrong.
+        let low_rounds = "$6$rounds=500$saltsalt$Ug2D4bAJ5IZh5WMRSGq7hQp0sMDLcUf1hIMWiZEgZ0tC4Qo9yJR5JzFxBuJmZ8dKw8iN2V2dJ0YQ7Yh5P1bX9.";
+        assert_eq!(stored_password_matches("anything", low_rounds), None);
+        let good = bcrypt::hash_with_salt("secret", 4, *b"0123456789abcdef").unwrap().format_for_version(bcrypt::Version::TwoY);
+        assert_eq!(stored_password_matches("secret", &good), Some(true));
+        assert_eq!(stored_password_matches("wrong", &good), Some(false));
+        // The same hash with non-zero unused bits in its last character.
+        let mut odd = good.clone();
+        let last = odd.pop().unwrap();
+        let alphabet = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let i = alphabet.find(last).unwrap();
+        odd.push(alphabet.as_bytes()[(i & !3) | 1] as char);
+        assert_ne!(stored_password_matches("wrong", &odd), Some(true));
+        assert_ne!(stored_password_matches("secret", &odd), Some(false), "{odd}");
+        assert_eq!(stored_password_matches("x", "$1$salt$abc"), None);
+    }
+
+    #[test]
     fn tally_counts_only_known_mailboxes() {
         let text = "Oct 26 11:10:00 imap-login: Info: Disconnected (auth failed, 2 attempts in 2 secs): user=<a@b.la>, method=PLAIN, rip=1.1.1.1, lip=2.2.2.2\n\
                     Oct 26 11:20:00 imap-login: Info: Disconnected (auth failed, 1 attempts in 2 secs): user=<A@B.la>, method=PLAIN, rip=1.1.1.2, lip=2.2.2.2\n\
                     Oct 26 11:20:00 imap-login: Info: Disconnected (auth failed, 9 attempts in 2 secs): user=<nobody@b.la>, method=PLAIN, rip=1.1.1.3, lip=2.2.2.2\n";
         let boxes: HashSet<String> = ["a@b.la".to_owned()].into_iter().collect();
-        let (f, l) = tally(text, &boxes, now());
+        let (f, l) = tally(text, &boxes, now(), &[]);
         assert!(l.is_empty());
         assert_eq!(f.len(), 1);
         let (count, ips) = f.values().next().unwrap();
         assert_eq!(*count, 3);
         assert_eq!(ips.len(), 2);
+        // Failures from an uncounted network (the paired MiraMail peer) are
+        // left out; the rest still counts.
+        let peer: Vec<ipnetwork::IpNetwork> = vec!["1.1.1.2/32".parse().unwrap()];
+        let (f, _) = tally(text, &boxes, now(), &peer);
+        let (count, ips) = f.values().next().unwrap();
+        assert_eq!(*count, 2);
+        assert_eq!(ips.len(), 1);
+        assert!(uncounted(&peer, "1.1.1.2"));
+        assert!(uncounted(&peer, "::ffff:1.1.1.2"));
+        assert!(!uncounted(&peer, "1.1.1.3"));
+        assert!(!uncounted(&[], "1.1.1.2"));
     }
 
     #[test]

@@ -159,7 +159,14 @@ rm -f /etc/sudoers.d/amira-solo
 if [[ -x /usr/local/lib/amira-solo/outbound-monitor.sh ]]; then
     /usr/local/lib/amira-solo/outbound-monitor.sh remove 2>/dev/null || true
 fi
-rm -rf /usr/local/lib/amira-solo
+# The MiraMail checker and the helper stay while Dovecot may still run
+# them (above: kept, loudly).
+if [[ ${miramail_keep:-0} == 1 ]]; then
+    [[ ! -d /usr/local/lib/amira-solo ]] || find /usr/local/lib/amira-solo -mindepth 1 -maxdepth 1 ! -name miramail-checker ! -name rootfs -exec rm -rf -- {} +
+else
+    rm -rf /usr/local/lib/amira-solo
+fi
+# (end of the helper directory's removal)
 
 # ---------------------------------------------------------------------------
 # Step 3: Remove Nginx panel vhost configuration
@@ -199,8 +206,8 @@ if ! $KEEP_DATA; then
     log_step "Dropping panel database and user..."
 
     if command -v psql &>/dev/null; then
-        sudo -u postgres psql -c "DROP DATABASE IF EXISTS amira_solo;" 2>/dev/null || true
-        sudo -u postgres psql -c "DROP ROLE IF EXISTS amira_solo;" 2>/dev/null || true
+        sudo -u postgres psql -X -w -c "DROP DATABASE IF EXISTS amira_solo;" 2>/dev/null || true
+        sudo -u postgres psql -X -w -c "DROP ROLE IF EXISTS amira_solo;" 2>/dev/null || true
     fi
 fi
 
@@ -242,9 +249,9 @@ if ! $KEEP_DATA; then
     # Remove hosting PostgreSQL databases (on userdata cluster)
     if command -v psql &>/dev/null; then
         log_step "Dropping hosting PostgreSQL databases..."
-        for db in $(sudo -u postgres psql -p 5433 -t -c "SELECT datname FROM pg_database WHERE datname LIKE 'usr_%';" 2>/dev/null | xargs || true); do
+        for db in $(sudo -u postgres psql -X -w -p 5433 -t -c "SELECT datname FROM pg_database WHERE datname LIKE 'usr_%';" 2>/dev/null | xargs || true); do
             log_info "  Dropping PG database: $db"
-            sudo -u postgres psql -p 5433 -c "DROP DATABASE IF EXISTS \"$db\";" 2>/dev/null || true
+            sudo -u postgres psql -X -w -p 5433 -c "DROP DATABASE IF EXISTS \"$db\";" 2>/dev/null || true
         done
     fi
 
@@ -302,6 +309,10 @@ fi
 # Remove the amira system user (panel service account)
 if id amira &>/dev/null; then
     userdel amira 2>/dev/null || true
+fi
+# The web server switch's database account (switch-webserver.sh)
+if id amira-dbclient &>/dev/null; then
+    userdel amira-dbclient 2>/dev/null || true
 fi
 
 # ---------------------------------------------------------------------------

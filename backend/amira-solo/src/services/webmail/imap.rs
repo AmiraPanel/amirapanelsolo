@@ -59,6 +59,11 @@ pub enum ImapError {
     /// TCP / TLS / greeting failure.
     #[error("connect: {0}")]
     Connect(String),
+    /// Dovecot answered the LOGIN with a temporary or internal failure
+    /// (`[UNAVAILABLE]`, `[SERVERBUG]`): its auth service could not decide.
+    /// Never a wrong password (nothing for fail2ban or a failure count).
+    #[error("temporary authentication failure: {0}")]
+    TempAuth(String),
     /// I/O or parse failure mid-command; the connection is unusable.
     #[error("protocol: {0}")]
     Protocol(String),
@@ -259,7 +264,7 @@ async fn open_once(cfg: &WebmailConfig, login: Login<'_>, id_cmd: Option<&str>, 
             // feed fail2ban).
             let upper = text.to_ascii_uppercase();
             if upper.contains("[UNAVAILABLE]") || upper.contains("[SERVERBUG]") || upper.contains("TEMPORARY") {
-                return Err(ImapError::Connect(format!("LOGIN: {text}")));
+                return Err(ImapError::TempAuth(text));
             }
             if is_master {
                 return Err(ImapError::MasterLogin(text));

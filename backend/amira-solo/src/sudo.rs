@@ -27,6 +27,8 @@ pub const VIA_ROOTFS: &[&str] = &[
     "crontab", "ufw", "unit-install", "freshclam", "config-put", "acme-token",
 ];
 
+pub const VIA_ROOTFS_FULL: &[&str] = &[];
+
 /// A path argument in one canonical spelling: repeated `/` collapsed, `.`
 /// components and a trailing `/` dropped (`/home/usr_a/` and
 /// `/home/usr_a/public_html/./` are the folders a file manager or a
@@ -67,7 +69,7 @@ pub fn rewrite(args: Vec<OsString>) -> Vec<OsString> {
     }
     let Some(program) = args.get(i).and_then(|p| p.to_str()) else { return args };
     let name = Path::new(program).file_name().and_then(OsStr::to_str).unwrap_or(program);
-    if !VIA_ROOTFS.contains(&name) {
+    if !VIA_ROOTFS.contains(&name) && !VIA_ROOTFS_FULL.contains(&name) {
         return args;
     }
     let name = OsString::from(name);

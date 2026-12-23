@@ -137,13 +137,735 @@ die() {
 #   1. the installer tree next to this script (git checkout / --local mode)
 #   2. a copy shipped inside the release tarball (passed in as $1)
 #   3. the root-owned copy stashed by the last install/upgrade
-# The panel's database as the panel's role: the database belongs to
-# amira_solo, whose owner can define functions, views and triggers, so the
-# lookups below run with that role's rights and not a superuser's. They
-# switch to amira_solo at connect (PGOPTIONS role); pg_catalog is searched
-# first. (Migrations run as postgres — the tables are postgres's own since
-# the first install.)
-panel_psql() { sudo -u postgres env PGOPTIONS="-c role=amira_solo -c search_path=pg_catalog,public" psql "$@"; }
+# The panel's database as the panel's role: a login of that role with its
+# own password, never a postgres session that switches role (a superuser
+# session keeps its rights under any role it takes). Everything that runs
+# inside the panel's database runs this way (migrations, the ledger, the
+# link's functions, every lookup); postgres only makes the role and the
+# database (lib/postgresql.sh) and hands the panel's objects to the panel's
+# role (panel_db_take_ownership).
+#
+# panel_db_run <user|-> <program> [args...]: <program> started by
+# lib/panel-db.py, which reads solo.toml's [database] url as the panel reads
+# it (sqlx), without following a link, and passes it on in the environment
+# only (PGHOST ... PGPASSWORD, DATABASE_URL), as <user>. Nothing of it is on
+# a command line. panel_db_super <program> [args...]: as postgres, always
+# amira_solo in the local main cluster (the ownership hand-over); refused
+# when the address names any other database.
+#
+# The helper is THIS script's own copy (panel_db_helper_source, below),
+# written to the root-only upgrade store before anything uses the database
+# (panel_db_helper_install): an older release's upgrader hands over only
+# this script (no lib/ beside it), the installed upgrader has none either,
+# a roll back puts the previous release's files back, and the release
+# folder is removed before the last steps. The copy is the same file as
+# lib/panel-db.py (scripts/panel-db-url-test.sh; scripts/embed-panel-db.sh
+# writes it).
+PANEL_DB_HELPER="${UPGRADE_STORE}/panel-db.py"
+panel_db_helper_install() {
+    local tmp
+    tmp="$(mktemp "${UPGRADE_STORE}/.panel-db.XXXXXX")" || return 1
+    if panel_db_helper_source > "$tmp" && chmod 0600 -- "$tmp" && mv -f -- "$tmp" "$PANEL_DB_HELPER"; then
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+panel_db_run() {
+    /usr/bin/python3 -I "$PANEL_DB_HELPER" run "$1" --toml "${AMIRA_HOME}/config/solo.toml" -- "${@:2}"
+}
+panel_db_super() {
+    /usr/bin/python3 -I "$PANEL_DB_HELPER" super --toml "${AMIRA_HOME}/config/solo.toml" -- "$@"
+}
+# BEGIN PANEL-DB HELPER (scripts/embed-panel-db.sh writes this block)
+panel_db_helper_source() { cat <<'AMIRA_PANEL_DB_PY'
+#!/usr/bin/python3 -I
+"""Amira Solo — a program connected to the panel's database.
+
+    panel-db run <user|-> <source>... -- <program> [args...]
+        <program> runs as <user> (`-`: as the caller), connected to the
+        panel's database as the panel's role: PGHOST, PGPORT, PGUSER,
+        PGDATABASE, PGPASSWORD ... and DATABASE_URL (for sqlx) in its
+        environment, nowhere on a command line. Started by root, the address
+        must name amira_solo in the main cluster (port 5432; its socket
+        folder only /var/run/postgresql, then served by the account
+        postgres): only the role and the password are the file's. As anyone
+        but the panel user (amira): no password file, no home folder.
+    panel-db super <source>... -- <program> [args...]
+        <program> runs as the system user postgres, connected as the role
+        postgres over the local socket to amira_solo in the main cluster
+        (port 5432): fixed here, never taken from the address, which must
+        name that same database or nothing runs. PGOPTIONS of the caller
+        is kept.
+    panel-db view
+        (tests) the address on standard input, as this helper reads it, as
+        JSON on standard output.
+
+<source> is tried in the order given, the first usable address wins:
+    --toml <solo.toml>             [database] url
+    --cred <.credentials>          the DATABASE_URL= line
+    --toml-tar <tar> <member>      [database] url of solo.toml inside a tar
+
+The address is the local database's, in the forms Solo writes:
+postgres[ql]://user[:password]@host[:port]/dbname with host localhost,
+127.0.0.1, [::1] or a percent-encoded socket folder, and only the settings
+sslmode (disable, allow, prefer, require), application_name and
+statement-cache-capacity. Anything else is refused with one message that
+repeats no part of the address. What is taken is read as the panel reads it
+(sqlx 0.8.6: percent-decoding, form-encoded settings). The libpq environment
+is built here from the parsed parts only, so nothing of it is ever read as a
+connection string or names a service, password or TLS file. Files are
+opened without following a link.
+
+backend/amira-solo/testdata/panel_db_urls.json holds the addresses the tests
+compare with sqlx itself. Run with `/usr/bin/python3 -I`; Python 3.11 or
+newer (tomllib).
+"""
+import ipaddress
+import json
+import os
+import pwd
+import re
+import stat
+import sys
+import unicodedata
+
+PANEL_USER = "amira"
+MAX_FILE = 1 << 20
+# The switch and upgrade harnesses (a user namespace that maps only root)
+# create this root-owned file; a real install never does. Here it means: no
+# change of user (the namespace has only root).
+TEST_MARKER = "/etc/amira-solo-safe-fs.test"
+LOCAL_SOCKET_DIR = "/var/run/postgresql"
+LOCAL_SOCKET_ALIASES = ("/var/run/postgresql", "/run/postgresql")
+# The superuser session's only target: the database every installer made,
+# in the main cluster as the installer created it (16/userdata is 5433).
+MAIN_CLUSTER_PORT = 5432
+PANEL_DB_NAME = "amira_solo"
+TARGET_REFUSED = ("the [database] url in solo.toml does not name the panel's own database "
+                  "(amira_solo in the local main PostgreSQL cluster, port 5432); nothing "
+                  "was run against any other database: correct the url, then try again")
+
+
+class Refused(Exception):
+    """A reason that never contains any part of the address."""
+
+
+def die(msg, code=1):
+    sys.stderr.write(f"panel-db: {msg}\n")
+    sys.exit(code)
+
+
+def test_mode():
+    try:
+        st = os.lstat(TEST_MARKER)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022
+
+
+# ── files, opened without following a link ──────────────────────────────
+
+def open_plain(path):
+    if not path.startswith("/") or "\0" in path:
+        raise Refused("not an absolute path")
+    parts = path.strip("/").split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        raise Refused("not a plain path")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for name in parts[:-1]:
+            nxt = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        last = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+    except OSError as e:
+        raise Refused(f"cannot be opened or a folder on the way is a link ({e.strerror})") from None
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(last).st_mode):
+        os.close(last)
+        raise Refused("not a plain file")
+    return last
+
+
+def read_text(f):
+    data = f.read(MAX_FILE + 1)
+    if len(data) > MAX_FILE:
+        raise Refused("larger than 1 MiB")
+    if not data.strip():
+        raise Refused("empty")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused("not UTF-8") from None
+
+
+def toml_url(text):
+    try:
+        import tomllib
+    except ImportError:
+        die("Python 3.11 or newer is needed (Ubuntu 24.04)")
+    try:
+        data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError, OverflowError, UnicodeError, MemoryError):
+        # (Also a 4300-digit number or brackets nested a thousand deep.)
+        raise Refused("not valid TOML") from None
+    db = data.get("database")
+    url = db.get("url") if isinstance(db, dict) else None
+    if not isinstance(url, str):
+        raise Refused("no [database] url")
+    return url
+
+
+def source_url(kind, args):
+    if kind == "--toml":
+        with os.fdopen(open_plain(args[0]), "rb") as f:
+            return toml_url(read_text(f))
+    if kind == "--cred":
+        with os.fdopen(open_plain(args[0]), "rb") as f:
+            text = read_text(f)
+        for line in text.splitlines():
+            if line.startswith("DATABASE_URL="):
+                return line[len("DATABASE_URL="):]
+        raise Refused("no DATABASE_URL line")
+    if kind == "--toml-tar":
+        import tarfile
+        # Read from the descriptor (seekable, opened without a link): only the
+        # headers on the way and the member itself, never the whole archive.
+        with os.fdopen(open_plain(args[0]), "rb") as f:
+            try:
+                with tarfile.open(fileobj=f, mode="r:") as tar:
+                    info = tar.getmember(args[1])
+                    if not info.isreg() or info.size > MAX_FILE:
+                        raise Refused("the member is not a plain file")
+                    return toml_url(read_text(tar.extractfile(info)))
+            except (tarfile.TarError, KeyError, OSError):
+                raise Refused("the member cannot be read") from None
+    raise Refused("unknown source")
+
+
+# ── the address: the local database's, in the forms Solo writes ──────────
+
+# The one answer to an address outside them (it repeats no part of it).
+UNSUPPORTED = ("the [database] url in solo.toml is not a form the upgrade supports; "
+               "Solo expects the local database, e.g. postgres://amira_solo:…@localhost/amira_solo")
+SSLMODES = ("disable", "allow", "prefer", "require")
+HEX = "0123456789abcdefABCDEF"
+
+
+def pct_decode(text):
+    """percent_encoding::percent_decode (as sqlx): `%` and two hex digits is
+    a byte, any other `%` stays."""
+    b = text.encode("utf-8")
+    out = bytearray()
+    i = 0
+    while i < len(b):
+        if b[i] == 0x25 and i + 2 < len(b) and chr(b[i + 1]) in HEX and chr(b[i + 2]) in HEX:
+            out.append(int(b[i + 1:i + 3], 16))
+            i += 3
+        else:
+            out.append(b[i])
+            i += 1
+    return bytes(out)
+
+
+def text(b):
+    """UTF-8 without control characters, or Refused."""
+    try:
+        s = b.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused(UNSUPPORTED) from None
+    if any(unicodedata.category(c) == "Cc" for c in s):
+        raise Refused(UNSUPPORTED)
+    return s
+
+
+def form_pairs(query):
+    """form_urlencoded::parse (as sqlx): `&`-separated, empty parts skipped,
+    the first `=` splits, `+` is a space, then percent-decoding."""
+    for part in query.split("&"):
+        if not part:
+            continue
+        k, _, v = part.partition("=")
+        yield text(pct_decode(k.replace("+", " "))), text(pct_decode(v.replace("+", " ")))
+
+
+def parse_url(url):
+    """postgres[ql]://user[:password]@host[:port]/dbname[?settings] where
+    host is localhost (any case, a trailing dot allowed), 127.0.0.1, [::1]
+    or a percent-encoded socket folder, and the settings are sslmode /
+    ssl-mode (disable, allow, prefer, require), application_name and
+    statement-cache-capacity. Anything else: Refused(UNSUPPORTED). The view
+    is what sqlx 0.8.6 makes of the same address (the host as sqlx gives it,
+    [::1] written out in full)."""
+    def need(cond):
+        if not cond:
+            raise Refused(UNSUPPORTED)
+
+    # Nothing sqlx's URL parser would trim, cut or encode differently.
+    need(url and all(unicodedata.category(c) not in ("Cc", "Zs") for c in url) and "#" not in url and "\\" not in url)
+    scheme, sep, rest = url.partition("://")
+    need(sep and scheme.lower() in ("postgres", "postgresql"))
+    slash = rest.find("/")
+    q = rest.find("?")
+    need(slash > 0 and (q < 0 or slash < q))
+    authority, path_query = rest[:slash], rest[slash:]
+    path, _, query = path_query.partition("?")
+    userinfo, at, hostport = authority.rpartition("@")
+    need(at and userinfo)
+    user_raw, colon, pass_raw = userinfo.partition(":")
+    need(user_raw and "[" not in userinfo and "]" not in userinfo)
+    user = text(pct_decode(user_raw))
+    password = text(pct_decode(pass_raw)) if colon else ""
+    # host[:port]
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        need(end > 0)
+        try:
+            need(ipaddress.IPv6Address(hostport[1:end]) == ipaddress.IPv6Address("::1") and "%" not in hostport[1:end])
+        except ValueError:
+            raise Refused(UNSUPPORTED) from None
+        host, port_part = hostport[:end + 1], hostport[end + 1:]
+        need(port_part == "" or port_part.startswith(":"))
+        port_raw = port_part[1:]
+        host_view = ipaddress.IPv6Address("::1").exploded
+    else:
+        host, _, port_raw = hostport.partition(":")
+        need(":" not in port_raw)
+        decoded = text(pct_decode(host))
+        if decoded.startswith("/"):
+            # A socket folder: written percent-encoded, an absolute path.
+            need(re.fullmatch(r"[A-Za-z0-9%._~-]+", host) is not None and re.fullmatch(r"[A-Za-z0-9/._~ -]+", decoded) is not None
+                 and ".." not in decoded.split("/"))
+            host_view = decoded
+        else:
+            need(host.lower().rstrip(".") == "localhost" and host.count(".") <= 1 or host == "127.0.0.1")
+            host_view = host
+    need(port_raw == "" or (len(port_raw) <= 5 and port_raw.isascii() and port_raw.isdigit() and 0 < int(port_raw) <= 65535))
+    port = int(port_raw) if port_raw else 5432
+    # /dbname: one non-empty segment, not a dot segment.
+    seg = path[1:]
+    need(seg and "/" not in seg and seg.lower() not in (".", "..", "%2e", ".%2e", "%2e.", "%2e%2e"))
+    dbname = text(pct_decode(seg))
+    sslmode, appname = "prefer", None
+    for k, val in form_pairs(query):
+        if k in ("sslmode", "ssl-mode"):
+            need(val.lower() in SSLMODES)
+            sslmode = val.lower()
+        elif k == "application_name":
+            appname = val
+        elif k == "statement-cache-capacity":
+            need(re.fullmatch(r"\+?[0-9]{1,20}", val) is not None and int(val) < 2 ** 64)
+        else:
+            raise Refused(UNSUPPORTED)
+    return {"host": host_view, "port": port, "user": user, "password": password or None,
+            "dbname": dbname, "sslmode": sslmode, "appname": appname}
+
+
+# ── the environment of the program ──────────────────────────────────────
+
+def pct_encode(text):
+    return "".join(c if (c.isascii() and (c.isalnum() or c in "-_~")) else "".join(f"%{x:02X}" for x in c.encode("utf-8")) for c in text)
+
+
+def rebuilt_url(v):
+    """The address for sqlx, in the form Solo writes, from the parsed parts."""
+    host = v["host"]
+    if host.startswith("/"):
+        host = pct_encode(host)
+    elif ":" in host:
+        host = "[::1]"
+    auth = pct_encode(v["user"]) + (":" + pct_encode(v["password"]) if v["password"] is not None else "")
+    url = f"postgres://{auth}@{host}:{v['port']}/{pct_encode(v['dbname'])}?sslmode={v['sslmode']}"
+    if v["appname"] is not None:
+        url += "&application_name=" + pct_encode(v["appname"])
+    return url
+
+
+BASE_ENV = {
+    "PGCONNECT_TIMEOUT": "10",
+    "PGSERVICEFILE": "/nonexistent/pg_service.conf",
+    "PGSYSCONFDIR": "/nonexistent",
+    "PGGSSENCMODE": "disable",
+}
+
+
+def clean_env():
+    return {k: v for k, v in os.environ.items() if not k.startswith("PG") and k != "DATABASE_URL"}
+
+
+def run_env(v, isolated, pinned):
+    env = clean_env()
+    env.update(BASE_ENV)
+    host = v["host"]
+    if pinned and host.startswith("/"):
+        # The system's socket folder (pinned): and the server behind it
+        # must be PostgreSQL's own account.
+        host = pinned[0]
+        if host == LOCAL_SOCKET_DIR:
+            env["PGREQUIREPEER"] = "postgres"
+    env.update({"PGHOST": host, "PGPORT": str(v["port"]), "PGUSER": v["user"],
+                "PGDATABASE": v["dbname"], "PGSSLMODE": v["sslmode"]})
+    if v["password"] is not None:
+        env["PGPASSWORD"] = v["password"]
+    if v["appname"] is not None:
+        env["PGAPPNAME"] = v["appname"]
+    if isolated:
+        # No password file and no home folder of anyone but the panel
+        # user's own (libpq and sqlx would read ~/.pgpass).
+        env["PGPASSFILE"] = "/nonexistent/pgpass"
+        env["HOME"] = "/nonexistent"
+    env["DATABASE_URL"] = rebuilt_url(v)
+    return env
+
+
+def local_target():
+    """The one database a session started by root goes to (super always,
+    run whenever this helper runs as root): the panel's database in the
+    local main cluster, as the installer made it. Never taken from the
+    address (a file the panel user writes). Tests, not as root, may name a
+    scratch cluster."""
+    sockdir, port = LOCAL_SOCKET_DIR, MAIN_CLUSTER_PORT
+    if os.geteuid() != 0:
+        sockdir = os.environ.get("AMIRA_PANEL_DB_TEST_SOCKET", sockdir)
+        port = int(os.environ.get("AMIRA_PANEL_DB_TEST_PORT", port))
+    return sockdir, port, PANEL_DB_NAME
+
+
+def check_target(v):
+    """The address must name local_target()'s database (its socket folder,
+    or localhost, 127.0.0.1 or ::1 on its port): only the role and the
+    password are the file's."""
+    sockdir, port, dbname = target = local_target()
+    folders = {sockdir.rstrip("/")}
+    if sockdir == LOCAL_SOCKET_DIR:
+        folders.update(LOCAL_SOCKET_ALIASES)
+    same_host = not v["host"].startswith("/") or v["host"].rstrip("/") in folders
+    if not (same_host and v["port"] == port and v["dbname"] == dbname):
+        die(TARGET_REFUSED)
+    return target
+
+
+def super_env(v):
+    sockdir, port, dbname = check_target(v)
+    env = clean_env()
+    if "PGOPTIONS" in os.environ:
+        env["PGOPTIONS"] = os.environ["PGOPTIONS"]
+    env.update(BASE_ENV)
+    su = "postgres"
+    if os.geteuid() != 0:
+        su = os.environ.get("AMIRA_PANEL_DB_TEST_SUPERUSER", su)
+    env.update({"PGHOST": sockdir, "PGPORT": str(port), "PGUSER": su,
+                "PGDATABASE": dbname,
+                "PGSSLMODE": "disable", "PGPASSFILE": "/nonexistent/pgpass"})
+    return env
+
+
+def caller_name():
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return None
+
+
+def become(name, env):
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        # (Only where no user is changed: a caller that is not root, the
+        # harnesses' namespace.)
+        if test_mode() or os.geteuid() != 0:
+            return
+        die(f"no system user {name}")
+    env.update({"USER": pw.pw_name, "LOGNAME": pw.pw_name})
+    if "HOME" not in env or env["HOME"] != "/nonexistent":
+        env["HOME"] = pw.pw_dir
+    # Only root changes user (a caller that is not root runs it as itself);
+    # the test harnesses' namespace has only root.
+    if test_mode() or os.geteuid() != 0:
+        return
+    os.initgroups(pw.pw_name, pw.pw_gid)
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+
+
+def address(sources):
+    reasons = []
+    for kind, args in sources:
+        label = args[0] if kind != "--toml-tar" else f"{args[1]} in {args[0]}"
+        try:
+            return parse_url(source_url(kind, args))
+        except Refused as e:
+            reasons.append(f"{label}: {e}")
+        except (ValueError, RecursionError, OverflowError, UnicodeError, MemoryError):
+            # Whatever else a damaged file makes of this: refused, the next
+            # source is tried (the snapshot's copy).
+            reasons.append(f"{label}: cannot be read")
+    die("the panel database's address cannot be used (" + "; ".join(reasons) + ")")
+
+
+def parse_sources(argv):
+    sources, i = [], 0
+    while i < len(argv) and argv[i] != "--":
+        kind = argv[i]
+        n = {"--toml": 1, "--cred": 1, "--toml-tar": 2}.get(kind)
+        if n is None or i + n >= len(argv):
+            die("usage: panel-db run <user|-> <source>... -- <program> [args...]")
+        sources.append((kind, argv[i + 1:i + 1 + n]))
+        i += 1 + n
+    prog = argv[i + 1:]
+    if not sources or not prog:
+        die("usage: panel-db run <user|-> <source>... -- <program> [args...]")
+    return sources, prog
+
+
+def execute(prog, env):
+    os.chdir("/")
+    try:
+        os.execvpe(prog[0], prog, env)
+    except OSError as e:
+        die(f"{prog[0]}: {e.strerror}")
+
+
+def main():
+    argv = sys.argv[1:]
+    if argv[:1] == ["view"]:
+        try:
+            v = parse_url(sys.stdin.read().rstrip("\n"))
+            print(json.dumps({"view": v, "rebuilt": rebuilt_url(v)}, sort_keys=True))
+        except Refused as e:
+            print(json.dumps({"refused": str(e)}))
+        except (ValueError, RecursionError, OverflowError, UnicodeError, MemoryError):
+            print(json.dumps({"refused": "cannot be read"}))
+        return 0
+    if argv[:1] == ["run"] and len(argv) >= 2:
+        user = argv[1]
+        sources, prog = parse_sources(argv[2:])
+        v = address(sources)
+        # Started by root: only the panel's own database. Run as anyone but
+        # the panel user (root, the build user, the switch's account): no
+        # password file, no home folder.
+        pinned = check_target(v) if os.geteuid() == 0 else None
+        name = user if user != "-" else caller_name()
+        env = run_env(v, name != PANEL_USER, pinned)
+        if user != "-":
+            become(user, env)
+        return execute(prog, env)
+    if argv[:1] == ["super"]:
+        sources, prog = parse_sources(argv[1:])
+        v = address(sources)
+        env = super_env(v)
+        become("postgres", env)
+        return execute(prog, env)
+    die("usage: panel-db run <user|-> <source>... -- <program> | super <source>... -- <program> | view")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+AMIRA_PANEL_DB_PY
+}
+# END PANEL-DB HELPER
+# psql as the panel user (whose files the URL comes from), connected as the
+# panel's role. Options of psql in "$@"; the database is the panel's.
+panel_psql() { panel_db_run "${AMIRA_USER:-amira}" psql -X -w "$@"; }
+# build_user_sqlx <user>: the absolute path of sqlx-cli as <user> finds it
+# (PATH and ~/.cargo/env of that user's own, no database settings in its
+# environment). It then runs by that path, with no home folder (panel-db.py
+# run).
+build_user_sqlx() {
+    local p
+    p="$(cd / && runuser -u "$1" -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$(getent passwd "$1" | cut -d: -f6)" \
+        /bin/bash -c 'source "$HOME/.cargo/env" 2>/dev/null; command -v sqlx' 2>/dev/null)" || return 1
+    [[ "$p" == /* && -f "$p" && -x "$p" ]] || return 1
+    printf '%s\n' "$p"
+}
+
+# Objects of the panel's database that a superuser made (every migration
+# of earlier panels ran as postgres) go to the database's owner, the panel's
+# role, so that everything later runs as that role: schemas (public to
+# pg_database_owner, as PostgreSQL 15 makes it), tables, views, sequences
+# not tied to a column, partitions, types and domains, functions,
+# aggregates and procedures, operators, collations, conversions, text
+# search dictionaries and configurations, extended statistics. Default
+# privileges a superuser set for its own future objects (1.32 and earlier:
+# ALTER DEFAULT PRIVILEGES ... GRANT ... TO amira_solo) are revoked: no
+# superuser makes objects there any more, and a dump with them does not
+# restore as the panel's role. Catalog changes only (ALTER ... OWNER, ALTER
+# DEFAULT PRIVILEGES): no code of the database runs, only pg_catalog is
+# searched, the session's settings are fixed here (the database's owner
+# may set defaults for its database), extension members stay with their
+# extension. Idempotent; nothing to do once done.
+panel_db_take_ownership() {
+    # As postgres on the local socket, to amira_solo in the main cluster
+    # (panel-db.py super: fixed there, never from the panel's files). The
+    # database must be owned by the panel's role, named here, not read.
+    local panel_role="amira_solo"
+    PGOPTIONS="-c search_path=pg_catalog -c role=none -c default_transaction_read_only=off -c standard_conforming_strings=on -c lock_timeout=30s -c statement_timeout=0 -c idle_in_transaction_session_timeout=0" \
+        panel_db_super psql -X -w -q -v ON_ERROR_STOP=1 -v panel_role="$panel_role" <<'SQL'
+SELECT pg_catalog.set_config('amira.panel_role', :'panel_role', false) \gset amira_
+DO $$
+DECLARE
+    expected_owner TEXT := pg_catalog.current_setting('amira.panel_role');
+    owner_name TEXT;
+    owner_super BOOLEAN;
+    r RECORD;
+BEGIN
+    BEGIN
+        PERFORM set_config('transaction_timeout', '0', true);
+    EXCEPTION WHEN undefined_object THEN NULL;
+    END;
+    IF current_database() = ANY (ARRAY['postgres', 'template0', 'template1']) THEN
+        RAISE EXCEPTION 'refused: % is a system database, not the panel''s', current_database();
+    END IF;
+    SELECT o.rolname, o.rolsuper INTO owner_name, owner_super
+      FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba
+     WHERE d.datname = current_database();
+    IF owner_super OR owner_name IS DISTINCT FROM expected_owner THEN
+        RAISE EXCEPTION 'refused: the database % is owned by % (a superuser: %), not by the panel''s role %', current_database(), owner_name, coalesce(owner_super, false), expected_owner
+            USING HINT = format('Give it to the panel''s role (as postgres: ALTER DATABASE %I OWNER TO %I), then run this again.', current_database(), expected_owner);
+    END IF;
+    -- Schemas.
+    FOR r IN
+        SELECT n.nspname
+          FROM pg_namespace n JOIN pg_roles o ON o.oid = n.nspowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_namespace'::regclass AND e.objid = n.oid AND e.deptype = 'e')
+    LOOP
+        IF r.nspname = 'public' THEN
+            EXECUTE 'ALTER SCHEMA public OWNER TO pg_database_owner';
+        ELSE
+            EXECUTE format('ALTER SCHEMA %I OWNER TO %I', r.nspname, owner_name);
+        END IF;
+    END LOOP;
+    -- Default privileges of superusers: every grant to another role
+    -- (in a schema), every grant to another named role (database-wide).
+    FOR r IN
+        SELECT DISTINCT pg_get_userbyid(d.defaclrole) AS rname, n.nspname, d.defaclobjtype AS t, a.grantee
+          FROM pg_default_acl d
+          JOIN pg_roles o ON o.oid = d.defaclrole
+          LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
+          CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+         WHERE o.rolsuper AND a.grantee <> d.defaclrole
+           AND (d.defaclnamespace <> 0 OR a.grantee <> 0)
+    LOOP
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I%s REVOKE ALL ON %s FROM %s',
+            r.rname,
+            CASE WHEN r.nspname IS NULL THEN '' ELSE format(' IN SCHEMA %I', r.nspname) END,
+            CASE r.t WHEN 'r' THEN 'TABLES' WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' WHEN 'T' THEN 'TYPES' ELSE 'SCHEMAS' END,
+            CASE WHEN r.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END);
+    END LOOP;
+    -- Relations (a sequence that belongs to a column follows its table).
+    FOR r IN
+        SELECT c.oid::regclass::text AS name
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_roles o ON o.oid = c.relowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND c.relkind = ANY (ARRAY['r', 'p', 'v', 'm', 'f', 'S']::"char"[])
+           AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_class'::regclass AND e.objid = c.oid AND e.deptype = 'e')
+           AND NOT (c.relkind = 'S' AND EXISTS (
+                    SELECT 1 FROM pg_depend e
+                     WHERE e.classid = 'pg_class'::regclass AND e.objid = c.oid
+                       AND e.refclassid = 'pg_class'::regclass AND e.deptype = ANY (ARRAY['a', 'i']::"char"[])))
+    LOOP
+        EXECUTE format('ALTER TABLE %s OWNER TO %I', r.name, owner_name);
+    END LOOP;
+    -- Types, domains and ranges (an array type follows its element type; a
+    -- table's row type follows the table). Here and for multiranges and
+    -- functions, "an extension's" also covers what PostgreSQL made for an
+    -- extension's object (internal dependencies: a range's multirange and
+    -- constructor functions), which stays with the extension.
+    FOR r IN
+        WITH RECURSIVE ext(classid, objid) AS (
+            SELECT d.classid, d.objid FROM pg_depend d WHERE d.deptype = 'e'
+            UNION
+            SELECT d.classid, d.objid FROM pg_depend d JOIN ext x ON d.refclassid = x.classid AND d.refobjid = x.objid WHERE d.deptype = 'i'
+        )
+        SELECT t.oid::regtype::text AS name, t.typtype
+          FROM pg_type t
+          JOIN pg_namespace n ON n.oid = t.typnamespace
+          JOIN pg_roles o ON o.oid = t.typowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND t.typtype = ANY (ARRAY['c', 'd', 'e', 'r']::"char"[])
+           AND (t.typtype <> 'c' OR EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c'))
+           AND NOT EXISTS (SELECT 1 FROM ext x WHERE x.classid = 'pg_type'::regclass AND x.objid = t.oid)
+    LOOP
+        EXECUTE format('ALTER %s %s OWNER TO %I', CASE WHEN r.typtype = 'd' THEN 'DOMAIN' ELSE 'TYPE' END, r.name, owner_name);
+    END LOOP;
+    -- Multiranges still a superuser's after their ranges moved (PostgreSQL
+    -- 17 and later move them with the range and refuse them on their own;
+    -- 14 to 16 leave them behind).
+    FOR r IN
+        WITH RECURSIVE ext(classid, objid) AS (
+            SELECT d.classid, d.objid FROM pg_depend d WHERE d.deptype = 'e'
+            UNION
+            SELECT d.classid, d.objid FROM pg_depend d JOIN ext x ON d.refclassid = x.classid AND d.refobjid = x.objid WHERE d.deptype = 'i'
+        )
+        SELECT t.oid::regtype::text AS name
+          FROM pg_type t
+          JOIN pg_namespace n ON n.oid = t.typnamespace
+          JOIN pg_roles o ON o.oid = t.typowner
+         WHERE o.rolsuper
+           AND t.typtype = 'm'
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND NOT EXISTS (SELECT 1 FROM ext x WHERE x.classid = 'pg_type'::regclass AND x.objid = t.oid)
+    LOOP
+        EXECUTE format('ALTER TYPE %s OWNER TO %I', r.name, owner_name);
+    END LOOP;
+    -- Functions, procedures, aggregates (one without arguments is f(*)).
+    FOR r IN
+        WITH RECURSIVE ext(classid, objid) AS (
+            SELECT d.classid, d.objid FROM pg_depend d WHERE d.deptype = 'e'
+            UNION
+            SELECT d.classid, d.objid FROM pg_depend d JOIN ext x ON d.refclassid = x.classid AND d.refobjid = x.objid WHERE d.deptype = 'i'
+        )
+        SELECT CASE p.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END AS kind,
+               CASE WHEN p.prokind = 'a'
+                    THEN format('%I.%I(%s)', n.nspname, p.proname,
+                                CASE WHEN p.pronargs = 0 THEN '*' ELSE pg_get_function_identity_arguments(p.oid) END)
+                    ELSE p.oid::regprocedure::text END AS name
+          FROM pg_proc p
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          JOIN pg_roles o ON o.oid = p.proowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND NOT EXISTS (SELECT 1 FROM ext x WHERE x.classid = 'pg_proc'::regclass AND x.objid = p.oid)
+    LOOP
+        EXECUTE format('ALTER %s %s OWNER TO %I', r.kind, r.name, owner_name);
+    END LOOP;
+    -- Operators, collations, conversions, text search, statistics.
+    FOR r IN
+        SELECT 'OPERATOR' AS kind, x.oid::regoperator::text AS name, x.oid, 'pg_operator'::regclass AS cls, x.oprowner AS own, x.oprnamespace AS nsp FROM pg_operator x
+        UNION ALL
+        SELECT 'COLLATION', format('%I.%I', n.nspname, x.collname), x.oid, 'pg_collation'::regclass, x.collowner, x.collnamespace FROM pg_collation x JOIN pg_namespace n ON n.oid = x.collnamespace
+        UNION ALL
+        SELECT 'CONVERSION', format('%I.%I', n.nspname, x.conname), x.oid, 'pg_conversion'::regclass, x.conowner, x.connamespace FROM pg_conversion x JOIN pg_namespace n ON n.oid = x.connamespace
+        UNION ALL
+        SELECT 'TEXT SEARCH DICTIONARY', x.oid::regdictionary::text, x.oid, 'pg_ts_dict'::regclass, x.dictowner, x.dictnamespace FROM pg_ts_dict x
+        UNION ALL
+        SELECT 'TEXT SEARCH CONFIGURATION', x.oid::regconfig::text, x.oid, 'pg_ts_config'::regclass, x.cfgowner, x.cfgnamespace FROM pg_ts_config x
+        UNION ALL
+        SELECT 'STATISTICS', format('%I.%I', n.nspname, x.stxname), x.oid, 'pg_statistic_ext'::regclass, x.stxowner, x.stxnamespace FROM pg_statistic_ext x JOIN pg_namespace n ON n.oid = x.stxnamespace
+    LOOP
+        CONTINUE WHEN NOT (SELECT o.rolsuper FROM pg_roles o WHERE o.oid = r.own);
+        CONTINUE WHEN (SELECT n.nspname FROM pg_namespace n WHERE n.oid = r.nsp) = ANY (ARRAY['pg_catalog', 'information_schema', 'pg_toast']);
+        CONTINUE WHEN (SELECT n.nspname FROM pg_namespace n WHERE n.oid = r.nsp) ~ '^pg_(toast_)?temp_';
+        CONTINUE WHEN EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = r.cls AND e.objid = r.oid AND e.deptype = 'e');
+        EXECUTE format('ALTER %s %s OWNER TO %I', r.kind, r.name, owner_name);
+    END LOOP;
+END
+$$;
+SQL
+}
 
 AMIRA_SUDO_HELPER_DIR="/usr/local/lib/amira-solo"
 
@@ -301,7 +1023,7 @@ UPGRADE_ALERT_IDS=""
 UPGRADE_ALERTS_FILE="/var/lib/amira-solo/upgrade.alerts"
 upgrade_alert() {
     local id
-    id="$(panel_psql -q -At -v ON_ERROR_STOP=1 -d amira_solo -v kind="$1" -v msg="$2" 2>/dev/null <<'SQL' || true
+    id="$(panel_psql -q -At -v ON_ERROR_STOP=1 -v kind="$1" -v msg="$2" 2>/dev/null <<'SQL' || true
 INSERT INTO alerts (alert_type, severity, message) SELECT :'kind', 'warning', :'msg'
 WHERE NOT EXISTS (SELECT 1 FROM alerts WHERE alert_type = :'kind' AND message = :'msg' AND NOT COALESCE(acknowledged, FALSE))
 RETURNING id;
@@ -324,7 +1046,7 @@ upgrade_alerts_take_back() {
         done < "$UPGRADE_ALERTS_FILE"
     fi
     if [[ -n "$ids" ]]; then
-        panel_psql -q -d amira_solo -c "DELETE FROM alerts WHERE id IN (${ids})" >/dev/null 2>&1 || true
+        panel_psql -q -c "DELETE FROM alerts WHERE id IN (${ids})" >/dev/null 2>&1 || true
     fi
     UPGRADE_ALERT_IDS=""
     rm -f -- "$UPGRADE_ALERTS_FILE"
@@ -388,6 +1110,7 @@ webmail_switch_step() {
         return 1
     fi
 }
+
 
 # ─── Step 6d: Cloudflare Tunnel and real visitor IPs ───────────────────
 #
@@ -464,7 +1187,7 @@ postfix_identity_step() {
     [[ -f /etc/postfix/main.cf ]] || return 0
     [[ -z "$(postconf -h myhostname 2>/dev/null | tr -d '[:space:]')" ]] || return 0
     local host
-    host="$(panel_psql -Atc "SELECT value FROM panel_settings WHERE key = 'hostname'" amira_solo 2>/dev/null | head -1 | tr -d '[:space:]')"
+    host="$(panel_psql -Atc "SELECT value FROM panel_settings WHERE key = 'hostname'" 2>/dev/null | head -1 | tr -d '[:space:]')"
     [[ "$host" == *.* && "$host" != "localhost" ]] || host="$(hostname -f 2>/dev/null || true)"
     [[ "$host" == *.* ]] || { warn "Postfix has no host name and the panel host name is not a full name; set myhostname in /etc/postfix/main.cf"; return 0; }
     local domain="$host"
@@ -1308,7 +2031,7 @@ app_env_files_step() {
 # to new apps.
 orphan_apps_step() {
     local rows out
-    rows="$(panel_psql -Atc "SELECT ac.system_username || ' ' || ap.name FROM apps ap JOIN accounts ac ON ac.id = ap.account_id WHERE ap.status IS DISTINCT FROM 'deleted' AND ac.system_username IS NOT NULL" amira_solo 2>/dev/null)" || {
+    rows="$(panel_psql -Atc "SELECT ac.system_username || ' ' || ap.name FROM apps ap JOIN accounts ac ON ac.id = ap.account_id WHERE ap.status IS DISTINCT FROM 'deleted' AND ac.system_username IS NOT NULL" 2>/dev/null)" || {
         warn "Apps left by deleted domains: the app list could not be read; not checked"
         return 0
     }
@@ -1966,7 +2689,7 @@ PGX_SUSPECTS=""
 # listed here, again at the end, and as an alert in the panel (Alerts page),
 # and the next upgrade tries it again.
 pgx_alert() { # <severity> <message> <metadata json>
-    panel_psql -q -v ON_ERROR_STOP=1 -d amira_solo -v sev="$1" -v msg="$2" -v meta="$3" >/dev/null 2>&1 <<'SQL' || true
+    panel_psql -q -v ON_ERROR_STOP=1 -v sev="$1" -v msg="$2" -v meta="$3" >/dev/null 2>&1 <<'SQL' || true
 INSERT INTO alerts (alert_type, severity, message, metadata) VALUES ('postgis_repair', :'sev', :'msg', CAST(:'meta' AS jsonb));
 SQL
 }
@@ -1977,7 +2700,7 @@ pg_extension_repair_step() {
     command -v jq >/dev/null 2>&1 || { warn "PostGIS repair skipped: jq is not installed (apt-get install jq, then upgrade again)"; return 0; }
     local dbs
     dbs="$(timeout 30 runuser -u postgres -- env PGOPTIONS="-c search_path=pg_catalog,pg_temp -c statement_timeout=10s" PGCONNECT_TIMEOUT=10 \
-        psql -X -q -At -p 5433 -d postgres -c "SELECT datname FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.~) '^usr_[a-z0-9_]+\$' ORDER BY 1" 2>>"$LOG_FILE")" \
+        psql -X -w -q -At -p 5433 -d postgres -c "SELECT datname FROM pg_catalog.pg_database WHERE datname OPERATOR(pg_catalog.~) '^usr_[a-z0-9_]+\$' ORDER BY 1" 2>>"$LOG_FILE")" \
         || { warn "PostGIS repair: the hosting PostgreSQL could not be read (see ${LOG_FILE}); it runs again at the next upgrade"; return 0; }
     local errf err ok
     for db in $dbs; do
@@ -2031,7 +2754,7 @@ upgrade_notices_step() { # <epoch seconds the upgrade started>
     local since="$1" lines tries=0
     command -v psql >/dev/null 2>&1 || return 0
     while :; do
-        lines="$(panel_psql -At amira_solo -c "SELECT message FROM alerts WHERE alert_type = 'load_balancer' AND created_at >= to_timestamp(${since}) ORDER BY id" 2>/dev/null || true)"
+        lines="$(panel_psql -At -c "SELECT message FROM alerts WHERE alert_type = 'load_balancer' AND created_at >= to_timestamp(${since}) ORDER BY id" 2>/dev/null || true)"
         [[ -n "$lines" || $tries -ge 5 ]] && break
         tries=$((tries + 1)); sleep 2
     done
@@ -2356,8 +3079,8 @@ mail_sni_step() {
 # ─── Database migrations ────────────────────────────────────────────────
 #
 # Applies every migration in $1 whose version is not yet in _sqlx_migrations,
-# each in its own transaction (psql -1, ON_ERROR_STOP), as the postgres
-# superuser — the same ledger installer/solo/lib/setup.sh::run_migrations
+# each in its own transaction (psql -1, ON_ERROR_STOP), as the panel's
+# role (panel_psql) — the same ledger installer/solo/lib/setup.sh::run_migrations
 # writes in release mode. Works whether the box was installed from a release
 # (psql ledger) or from source (`sqlx migrate run` ledger): only the version
 # column is consulted. The checksum is recorded as SHA-384 of the file, which
@@ -2371,26 +3094,29 @@ run_pending_migrations() {
 
     [[ -d "$dir" ]] || { warn "No migrations directory at ${dir}"; return 0; }
 
-    sudo -u postgres psql -q "$db" -c "
-        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+    panel_db_take_ownership >>"$LOG_FILE" 2>&1 \
+        || { error "Could not hand the panel database's objects to its role — see ${LOG_FILE}"; return 1; }
+    panel_psql -q -v ON_ERROR_STOP=1 <<'SQL' >>"$LOG_FILE" 2>&1 || { error "Cannot use the panel database (${db}) — see ${LOG_FILE}"; return 1; }
+        CREATE TABLE IF NOT EXISTS public._sqlx_migrations (
             version BIGINT PRIMARY KEY,
             description TEXT NOT NULL,
             installed_on TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             success BOOLEAN NOT NULL,
             checksum BYTEA NOT NULL,
             execution_time BIGINT NOT NULL DEFAULT 0
-        );" >>"$LOG_FILE" 2>&1 || { error "Cannot reach the panel database (${db})"; return 1; }
+        );
+SQL
 
     local f name version description checksum
     while IFS= read -r f; do
         name="$(basename "$f")"
         version="$(grep -oP '^\d+' <<<"$name" || true)"
         [[ -n "$version" ]] || continue
-        if sudo -u postgres psql -t -A "$db" -c "SELECT 1 FROM _sqlx_migrations WHERE version = ${version};" 2>/dev/null | grep -q 1; then
+        if panel_psql -q -t -A -c "SELECT 1 FROM public._sqlx_migrations WHERE version = ${version};" 2>/dev/null | grep -q 1; then
             continue
         fi
         log "Applying migration: ${name}"
-        if ! sudo -u postgres psql -q --set ON_ERROR_STOP=on -1 "$db" < "$f" >>"$LOG_FILE" 2>&1; then
+        if ! panel_psql -q -v ON_ERROR_STOP=1 -1 < "$f" >>"$LOG_FILE" 2>&1; then
             error "Migration ${name} failed — see ${LOG_FILE}"
             return 1
         fi
@@ -2400,18 +3126,13 @@ run_pending_migrations() {
         checksum="$(sha384sum "$f" | awk '{print $1}')"
         # execution_time explicitly: a ledger created by `sqlx migrate run`
         # (source installs) has no default for it, and every row was refused.
-        sudo -u postgres psql -q "$db" -c "
-            INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+        panel_psql -q -v ON_ERROR_STOP=1 <<<"
+            INSERT INTO public._sqlx_migrations (version, description, success, checksum, execution_time)
             VALUES (${version}, '${description//\'/\'\'}', true, decode('${checksum}', 'hex'), 0)
             ON CONFLICT (version) DO NOTHING;" >>"$LOG_FILE" 2>&1 \
             || warn "Applied ${name} but could not record it in _sqlx_migrations"
         applied=$((applied + 1))
     done < <(find "$dir" -maxdepth 1 -name '*.sql' -type f | sort)
-
-    # Objects created by the postgres superuser must stay usable by the panel.
-    sudo -u postgres psql -q "$db" -c "
-        GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO amira_solo;
-        GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO amira_solo;" >>"$LOG_FILE" 2>&1 || true
 
     log "Migrations complete (${applied} applied)"
 }
@@ -2463,10 +3184,10 @@ preflight_site_configs() {
     fi
     # A site sent to a local app (1.30.0) owns that port too. The table is
     # new: an upgrade from an older version does not have it yet.
-    if [[ "$(panel_psql -At amira_solo -c "SELECT to_regclass('public.domain_local_proxies') IS NOT NULL" 2>/dev/null)" == t ]]; then
+    if [[ "$(panel_psql -At -c "SELECT to_regclass('public.domain_local_proxies') IS NOT NULL" 2>/dev/null)" == t ]]; then
         local_proxy="UNION SELECT port FROM domain_local_proxies WHERE domain_id = d.id"
         # During a port change (1.30.0): the port before it too.
-        if [[ "$(panel_psql -At amira_solo -c "SELECT count(*) FROM information_schema.columns WHERE table_name = 'domain_local_proxies' AND column_name = 'previous_port'" 2>/dev/null)" == 1 ]]; then
+        if [[ "$(panel_psql -At -c "SELECT count(*) FROM information_schema.columns WHERE table_name = 'domain_local_proxies' AND column_name = 'previous_port'" 2>/dev/null)" == 1 ]]; then
             local_proxy="${local_proxy} UNION SELECT previous_port FROM domain_local_proxies WHERE domain_id = d.id AND previous_port IS NOT NULL"
         fi
     fi
@@ -2482,7 +3203,7 @@ preflight_site_configs() {
                 warn "site configuration check: ${f}: $(tail -1 "$err" | sed 's/^amira-rootfs: //')"
             fi
         done
-    done < <(panel_psql -At -F'|' amira_solo -c "
+    done < <(panel_psql -At -F'|' -c "
         SELECT d.domain, a.system_username, replace(d.id::text, '-', ''),
                COALESCE((SELECT string_agg(DISTINCT p::text, ',') FROM (
                    SELECT port AS p FROM apps WHERE account_id = a.id AND port IS NOT NULL AND status IS DISTINCT FROM 'deleted'
@@ -2648,6 +3369,14 @@ SYSTEM_PATHS=(
     # back; and the mark of a mail setup still owed, as before the upgrade.
     /etc/dovecot/dovecot.conf
     /var/lib/amira-solo/mail-setup-pending
+    # The MiraMail grants passdb's include and wrapper (rewritten by the
+    # upgrade where dovecot.conf names them): back with the dovecot.conf
+    # and the checker (in /usr/local/lib/amira-solo) they go with, so the
+    # restored Dovecot never runs a wrapper of one version against the
+    # checker of another. Absent ones (never paired: no dovecot.conf names
+    # them) stay absent.
+    /etc/dovecot/miramail-grants.conf
+    /etc/dovecot/miramail-grants-check
 )
 # Globs, as they are when this upgrade starts (an absent one is not listed).
 for _p in /etc/php/[0-9].[0-9]/fpm/pool.d /etc/systemd/system/amira-app-*.service; do
@@ -2790,7 +3519,7 @@ upgrade_commit() {
 app_env_object_step() {
     command -v psql >/dev/null 2>&1 || return 0
     local n
-    n="$(panel_psql -At amira_solo -c "
+    n="$(panel_psql -At -c "
         WITH c AS (
           UPDATE apps SET env_vars = COALESCE((
                  SELECT jsonb_object_agg(e.pair->>0, e.pair->1 ORDER BY e.ord)
@@ -3017,7 +3746,7 @@ upgrade_probe_sites() {
         echo "the site checks ask as the visitor ${id} (a Cloudflare Tunnel is set up and sites refuse unknown visitors)" >&2
     fi
     command -v psql >/dev/null 2>&1 || { echo "psql is missing: the sites cannot be listed" >&2; return 1; }
-    list="$(panel_psql -At -F $'\t' amira_solo -c "SELECT domain, CASE WHEN ssl_enabled THEN 't' ELSE 'f' END FROM domains ORDER BY domain" 2>/dev/null)" \
+    list="$(panel_psql -At -F $'\t' -c "SELECT domain, CASE WHEN ssl_enabled THEN 't' ELSE 'f' END FROM domains ORDER BY domain" 2>/dev/null)" \
         || { echo "the sites could not be listed from the database" >&2; return 1; }
     while IFS=$'\t' read -r d ssl; do
         [[ "$d" =~ ^[a-z0-9.-]+$ ]] || continue
@@ -3162,6 +3891,10 @@ rollback() {
 
 # One upgrade at a time, never during a switch; an interrupted one first.
 upgrade_lock
+# This script's own database helper, once no other upgrade runs and before
+# anything uses the database (an interrupted upgrade's roll back below
+# included).
+panel_db_helper_install || die "the panel database helper could not be written to ${UPGRADE_STORE}"
 CURRENT_VERSION=$(get_current_version)
 upgrade_recover
 log "Current version: ${CURRENT_VERSION}"
@@ -3204,6 +3937,9 @@ if $LOCAL_MODE; then
     step "Building backend..."
     sudo -u "$BUILD_USER" bash -c "
         source \"\$HOME/.cargo/env\" 2>/dev/null
+        # Every build must succeed: a failed panel build is never hidden
+        # by a later one that works.
+        set -e
         cd '${PROJECT_DIR}/backend'
         cargo build --release --bin amira-solo
     " || die "the backend did not build (nothing was changed)"
@@ -3389,18 +4125,22 @@ if $LOCAL_MODE; then
     # Per-domain mail certificates (SNI): Dovecot include (idempotent)
     mail_sni_step
 
+
     # Run migrations
     step "Running database migrations..."
     mkdir -p "${AMIRA_HOME}/migrations"
     cp "${PROJECT_DIR}/backend/amira-solo/migrations/"*.sql "${AMIRA_HOME}/migrations/" 2>/dev/null || true
-    DB_URL=$(read_solo_toml | grep -oP 'url\s*=\s*"\K[^"]+' | head -1)
-    # The URL and the folder go in as the environment and an argument, never
-    # into the script's text.
-    if [[ -n "$DB_URL" ]] && sudo -u "$BUILD_USER" env DATABASE_URL="$DB_URL" bash -c '
-            source "$HOME/.cargo/env" 2>/dev/null
-            command -v sqlx >/dev/null || exit 1
-            cd -- "$1" && sqlx migrate run
-        ' amira-migrate "${PROJECT_DIR}/backend/amira-solo" >>"$LOG_FILE" 2>&1; then
+    # sqlx runs as the panel's role too: objects a superuser made go to it
+    # first; a refusal stops the upgrade, as in a release upgrade.
+    if ! panel_db_take_ownership >>"$LOG_FILE" 2>&1; then
+        error "Could not hand the panel database's objects to its role (see ${LOG_FILE})"
+        rollback_local
+    fi
+    # sqlx-cli by its path, found as the build user; it runs with the URL in
+    # the environment only (panel-db.py run), the folder as an argument, no
+    # password on a command line, no home folder of the build user's.
+    if sqlx_bin="$(build_user_sqlx "$BUILD_USER")" \
+        && panel_db_run "$BUILD_USER" "$sqlx_bin" migrate run --source "${PROJECT_DIR}/backend/amira-solo/migrations" >>"$LOG_FILE" 2>&1; then
         log "Migrations complete (sqlx)"
     else
         # No sqlx-cli, or a release-installed box whose ledger sqlx rejects:
@@ -3827,6 +4567,7 @@ mail_protection_step "${EXTRACT_DIR}/installer/lib/mail_protection.sh"
 
 # Per-domain mail certificates (SNI): Dovecot include (idempotent)
 mail_sni_step
+
 
 # Keep the new upgrader before the extracted tree goes away — with the
 # library its retry of the post-commit steps needs (lib/webmail.sh).

@@ -79,7 +79,7 @@ pub async fn spawn_all(
     ));
 
     // Panel self-backup: daily at 3:00 AM
-    tokio::spawn(panel_backup::run(db.clone(), encryption_key));
+    tokio::spawn(panel_backup::run(db.clone(), config.database.url.clone(), encryption_key));
 
     // Account disk + bandwidth usage (dashboard meters; the backup disk
     // guard sizes backups from it): every hour.

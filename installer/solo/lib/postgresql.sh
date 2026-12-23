@@ -26,18 +26,19 @@ install_postgresql() {
     PG_PASSWORD=$(generate_password 32)
 
     log_step "Creating amira_solo database and user..."
-    sudo -u postgres psql -tc "SELECT 1 FROM pg_roles WHERE rolname='amira_solo'" | grep -q 1 || {
-        sudo -u postgres psql -c "CREATE ROLE amira_solo WITH LOGIN PASSWORD '$PG_PASSWORD';"
+    sudo -u postgres psql -X -w -tc "SELECT 1 FROM pg_roles WHERE rolname='amira_solo'" | grep -q 1 || {
+        # The password on standard input, never on a command line.
+        sudo -u postgres psql -X -w -q -v ON_ERROR_STOP=1 <<<"CREATE ROLE amira_solo WITH LOGIN PASSWORD '$PG_PASSWORD';"
         log_info "Created PostgreSQL role: amira_solo"
     }
 
-    sudo -u postgres psql -tc "SELECT 1 FROM pg_database WHERE datname='amira_solo'" | grep -q 1 || {
-        sudo -u postgres psql -c "CREATE DATABASE amira_solo OWNER amira_solo;"
+    sudo -u postgres psql -X -w -tc "SELECT 1 FROM pg_database WHERE datname='amira_solo'" | grep -q 1 || {
+        sudo -u postgres psql -X -w -c "CREATE DATABASE amira_solo OWNER amira_solo;"
         log_info "Created PostgreSQL database: amira_solo"
     }
 
     # Grant privileges
-    sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE amira_solo TO amira_solo;"
+    sudo -u postgres psql -X -w -c "GRANT ALL PRIVILEGES ON DATABASE amira_solo TO amira_solo;"
 
     # Allow password auth for amira_solo user (scram-sha-256 for modern PG)
     local pg_hba="/etc/postgresql/16/main/pg_hba.conf"
@@ -58,7 +59,7 @@ install_postgresql() {
     save_credential "DATABASE_URL" "postgres://amira_solo:${PG_PASSWORD}@127.0.0.1:5432/amira_solo"
 
     # Verify connection
-    PGPASSWORD="$PG_PASSWORD" psql -h 127.0.0.1 -U amira_solo -d amira_solo -c "SELECT 1;" &>/dev/null && \
+    PGPASSWORD="$PG_PASSWORD" psql -X -w -h 127.0.0.1 -U amira_solo -d amira_solo -c "SELECT 1;" &>/dev/null && \
         log_success "PostgreSQL 16 installed and configured" || \
         log_warn "PostgreSQL installed but connection test failed — check pg_hba.conf"
 }

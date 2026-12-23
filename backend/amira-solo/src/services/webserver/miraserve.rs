@@ -1302,17 +1302,17 @@ fn backend(rt: &Runtime) -> ProxySpec {
     long_lived(ProxySpec::local_app(rt.backend_port))
 }
 
-/// The panel itself: the frontend build, the API (with its WebSockets and
-/// the MCP stream), OAuth discovery and the open terminal sessions.
-#[must_use]
-pub fn panel_site(rt: &Runtime, state: &State) -> SiteModel {
+/// The names the panel's site block answers under (`localhost` aside):
+/// its hostname, and the installer's `panel_hosts` only until it has one
+/// (addresses stay). Pure.
+fn panel_hosts(rt: &Runtime, panel: &PanelState) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
-    for h in state.panel.hostname.iter().chain(&rt.cfg.panel_hosts).chain(&state.panel.local_hosts) {
+    for h in panel.hostname.iter().chain(&rt.cfg.panel_hosts).chain(&panel.local_hosts) {
         let h = h.to_ascii_lowercase();
         // Once the panel has its hostname, the installer's names (often a
         // guessed <host>.example.com) go: only addresses stay besides it.
         let is_address = h.parse::<std::net::IpAddr>().is_ok() || (h.starts_with('[') && h.ends_with(']'));
-        if state.panel.hostname.as_deref().is_some_and(|name| name != h) && !is_address {
+        if panel.hostname.as_deref().is_some_and(|name| name != h) && !is_address {
             continue;
         }
         // `panel_hosts` comes from the installer: host names, IPv4 addresses
@@ -1322,6 +1322,41 @@ pub fn panel_site(rt: &Runtime, state: &State) -> SiteModel {
             hosts.push(h);
         }
     }
+    hosts
+}
+
+/// The names MiraServe serves the panel under now ([`panel_site`]), for the
+/// panel's own checks (passkeys); `None` when MiraServe's runtime or its
+/// panel record is not there.
+pub async fn served_panel_hosts() -> Option<Vec<String>> {
+    served_panel_hosts_in(runtime()?).await
+}
+
+/// [`served_panel_hosts`] for `rt`. Unlike the configuration writer (which
+/// starts a missing `panel.json` from scratch), a missing or unreadable
+/// record is `None` here: what MiraServe serves then is not known, so no
+/// name is trusted.
+async fn served_panel_hosts_in(rt: &Runtime) -> Option<Vec<String>> {
+    let panel: PanelState = match read_json_checked(&Path::new(&rt.cfg.state_dir).join("panel.json")).await {
+        Ok(Some(panel)) => panel,
+        Ok(None) => {
+            tracing::warn!("MiraServe's panel record is missing");
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "MiraServe's panel record cannot be read");
+            return None;
+        }
+    };
+    let panel = PanelState { local_hosts: crate::services::local_addrs::ipv6_site_names(), ..panel };
+    Some(panel_hosts(rt, &panel).into_iter().filter(|h| h != "localhost").collect())
+}
+
+/// The panel itself: the frontend build, the API (with its WebSockets and
+/// the MCP stream), OAuth discovery and the open terminal sessions.
+#[must_use]
+pub fn panel_site(rt: &Runtime, state: &State) -> SiteModel {
+    let mut hosts = panel_hosts(rt, &state.panel);
     if hosts.is_empty() {
         hosts.push("localhost".to_owned());
     }
@@ -3927,6 +3962,31 @@ mod tests {
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(std::fs::metadata(&folder).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "no temporary file stays");
+    }
+
+    #[tokio::test]
+    async fn without_its_panel_record_no_panel_name_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rt = rt();
+        rt.cfg.state_dir = dir.path().display().to_string();
+        rt.cfg.panel_hosts = vec!["srv1.example.org".into()];
+        assert_eq!(served_panel_hosts_in(&rt).await, None, "missing panel.json");
+        std::fs::write(dir.path().join("panel.json"), "{ not json").unwrap();
+        assert_eq!(served_panel_hosts_in(&rt).await, None, "unreadable panel.json");
+        std::fs::write(dir.path().join("panel.json"), "{}").unwrap();
+        assert!(served_panel_hosts_in(&rt).await.unwrap().contains(&"srv1.example.org".to_owned()));
+        std::fs::write(dir.path().join("panel.json"), r#"{"hostname":"panel.example.com"}"#).unwrap();
+        let named = served_panel_hosts_in(&rt).await.unwrap();
+        assert!(named.contains(&"panel.example.com".to_owned()) && !named.contains(&"srv1.example.org".to_owned()), "{named:?}");
+    }
+
+    #[test]
+    fn the_panel_answers_under_the_installers_names_until_it_has_a_hostname() {
+        let mut rt = rt();
+        rt.cfg.panel_hosts = vec!["srv1.example.org".into(), "203.0.113.7".into(), "localhost".into()];
+        assert_eq!(panel_hosts(&rt, &PanelState::default()), vec!["srv1.example.org", "203.0.113.7"]);
+        let named = PanelState { hostname: Some("panel.example.com".into()), ..PanelState::default() };
+        assert_eq!(panel_hosts(&rt, &named), vec!["panel.example.com", "203.0.113.7"]);
     }
 
     fn rt() -> Runtime {

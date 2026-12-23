@@ -14,7 +14,7 @@ use sqlx::PgPool;
 /// missing the window with a 60-second polling interval. The
 /// `backup_exists_for_today()` guard prevents duplicate runs within the
 /// same UTC day.
-pub async fn run(db: PgPool, encryption_key: Option<[u8; 32]>) {
+pub async fn run(db: PgPool, database_url: String, encryption_key: Option<[u8; 32]>) {
     let interval = Duration::from_secs(60);
     tracing::info!("Panel backup task started (daily at 03:00 UTC)");
 
@@ -26,6 +26,7 @@ pub async fn run(db: PgPool, encryption_key: Option<[u8; 32]>) {
             if !crate::services::panel_backup::backup_exists_for_today().await {
                 match crate::services::panel_backup::execute_panel_backup(
                     &db,
+                    &database_url,
                     encryption_key.as_ref(),
                 )
                 .await

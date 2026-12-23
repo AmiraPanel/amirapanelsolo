@@ -238,8 +238,22 @@ pub async fn reload_dovecot() -> Result<(), AppError> {
     Ok(())
 }
 
+/// MiraMail grants (Solo Full) follow a mailbox change that committed — or
+/// may have: a failed query or commit whose outcome is unknown calls this
+/// too. The grants file is rewritten (or held when the database cannot be
+/// read), in a task of its own, coalesced (one running, one owed): no
+/// mailbox operation waits on it. Nothing
+/// on a server that was never paired; a no-op in Community.
+pub fn mailbox_grants_follow(db: &PgPool) {
+    let _ = db;
+}
+
 /// Rebuild users file and reload.
 pub async fn rebuild_and_reload(db: &PgPool, config: &EmailConfig) -> Result<(), AppError> {
+    // MiraMail grants (Solo Full) of a mailbox that was deleted, suspended,
+    // locked or got a new password follow, in a task of their own (outside
+    // the rebuild lock: ordinary mailbox work never waits on MiraMail).
+    mailbox_grants_follow(db);
     let _guard = DOVECOT_REBUILD_LOCK.lock().await;
     rebuild_users_file(db, config).await?;
     reload_dovecot().await?;

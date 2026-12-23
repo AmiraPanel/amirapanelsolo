@@ -683,8 +683,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .acquire_timeout(std::time::Duration::from_secs(5))
         .idle_timeout(std::time::Duration::from_secs(300))
         .connect(&config.database.url)
-        .await
-        .map_err(|e| format!("failed to connect to database: {e}"))?;
+        .await;
+    let db = match db {
+        Ok(db) => db,
+        Err(e) => {
+            return Err(format!("failed to connect to database: {e}").into());
+        }
+    };
 
     tracing::info!("database connection pool established");
 
@@ -849,9 +854,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let app = routes::build_router(state)
-        .layer(cors)
-        .layer(TraceLayer::new_for_http());
+
+    let app = routes::build_router(state.clone()).layer(cors);
+    let app = app.layer(TraceLayer::new_for_http());
 
     tracing::info!(%addr, "Amira Solo server starting");
 

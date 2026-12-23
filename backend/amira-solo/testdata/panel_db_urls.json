@@ -1,0 +1,729 @@
+[
+  {
+    "url": "postgres://amira_solo:p%40ss@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "p@ss",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@127.0.0.1:5432/amira_solo",
+    "sqlx": {
+      "host": "127.0.0.1",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgresql://amira_solo:pw@[::1]:5433/amira_solo",
+    "sqlx": {
+      "host": "0000:0000:0000:0000:0000:0000:0000:0001",
+      "port": 5433,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@[0:0:0:0:0:0:0:1]/amira_solo",
+    "sqlx": {
+      "host": "0000:0000:0000:0000:0000:0000:0000:0001",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@%2Fvar%2Frun%2Fpostgresql/amira_solo",
+    "sqlx": {
+      "host": "/var/run/postgresql",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@%2fvar%2frun%2fpostgresql:5433/amira_solo",
+    "sqlx": {
+      "host": "/var/run/postgresql",
+      "port": 5433,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@%2Ftmp%2Fsock%20dir/amira_solo",
+    "sqlx": {
+      "host": "/tmp/sock dir",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:50%off@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "50%off",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:a%4@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "a%4",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:p%2Bw+x@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "p+w+x",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:my@secret@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "my@secret",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:p:w:x@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "p:w:x",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:p%25%32%30w@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "p%20w",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:p\"w{}|^`@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "p\"w{}|^`",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:%C3%BCnicode@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "ünicode",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:ünicode@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "ünicode",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": null,
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": null,
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://am%C3%BCra:pw@localhost/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amüra",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "PostgreS://amira_solo:pw@LOCALHOST/amira_solo",
+    "sqlx": {
+      "host": "LOCALHOST",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@Localhost./amira_solo",
+    "sqlx": {
+      "host": "Localhost.",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost:/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost:65535/amira_solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 65535,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/am%2Fira",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "am/ira",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira%20solo",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslmode=disable",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "disable",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?ssl-mode=Disable&&statement-cache-capacity=0&",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "disable",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslmode=REQUIRE",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "require",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslmode=allow&sslmode=prefer",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?%73slmode=require",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "require",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?statement-cache-capacity=+100",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?statement-cache-capacity=%2B100",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": null
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?application_name=amira+solo%21",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": "amira solo!"
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?application_name=",
+    "sqlx": {
+      "host": "localhost",
+      "port": 5432,
+      "user": "amira_solo",
+      "password": "pw",
+      "dbname": "amira_solo",
+      "sslmode": "prefer",
+      "appname": ""
+    },
+    "ours": "same"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslmode=verify-ca",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslmode=verify-full",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslmode=bogus",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslrootcert=system",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslrootcert=config/ca.pem",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?sslcert=/c.pem&sslkey=/k.pem",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?ssl-root-cert=/ca.pem",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?hostaddr=127.0.0.1",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?host=/var/run/postgresql",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?port=5433",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?user=other",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?password=other",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?dbname=other",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/?dbname=",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?options=-c%20search_path%3Dpublic",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?options[statement_timeout]=5min",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?service=evil&passfile=/root/.pgpass",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?statement-cache-capacity=x",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo?application_name=a%00b",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@db.example.test/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@10.0.0.5/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@[::ffff:127.0.0.1]/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@127.0.0.2/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost.localdomain/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost../amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@a,localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@[fe80::1%25eth0]/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@:5432/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost?sslmode=disable",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo/",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/a/../amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/%2E",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost:0/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost:70000/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost:54x/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres:/amira_solo?user=amira_solo&password=pw",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres:?host=/var/run/postgresql&user=amira_solo&dbname=amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres:///amira_solo?host=/tmp&user=amira_solo&password=pw",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://:pw@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:abc?S3cretP@ssw0rd@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:abc#S3cret@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/amira_solo#fragment",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "  postgres://amira_solo:pw@localhost/amira_solo ",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:p w@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:p\tw@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:p%0Aw@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:p%7Fw@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:p%FFw@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@%2Ftmp%2F..%2Fetc/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@%2Ftmp%3Cx/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "mysql://amira_solo:pw@localhost/amira_solo",
+    "sqlx": null,
+    "ours": "refused"
+  },
+  {
+    "url": "postgres://amira_solo:pw@localhost/dbname=x%20passfile=/tmp/f?x=1",
+    "sqlx": null,
+    "ours": "refused"
+  }
+]

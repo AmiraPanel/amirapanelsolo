@@ -51,10 +51,16 @@ impl SlidingWindow {
     }
 
     /// Check and record in one step (for quotas such as sends per hour).
+    /// Atomic: concurrent callers for one key cannot both pass the limit.
     pub fn take(&self, key: &str, limit: usize) -> Result<(), u64> {
         let now = Instant::now();
-        self.check_at(key, limit, now)?;
-        self.record_at(key, now);
+        let mut q = self.events.entry(key.to_owned()).or_default();
+        Self::trim(&mut q, self.window, now);
+        if q.len() >= limit {
+            let oldest = q.front().copied().unwrap_or(now);
+            return Err(self.window.saturating_sub(now.duration_since(oldest)).as_secs().max(1));
+        }
+        q.push_back(now);
         Ok(())
     }
 

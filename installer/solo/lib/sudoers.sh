@@ -3187,6 +3187,9 @@ def sd_quote(arg):
 ACME_WEBROOT = "/opt/amira-solo/acme-webroot"
 
 
+
+
+
 def acme_token(verb, token):
     """`acme-token put|remove <token>`: the HTTP-01 answer MiraServe serves
     from its server-level `acme-webroot` (1a77e01). MiraServe serves a token
@@ -6995,9 +6998,8 @@ amira ALL=(root) NOPASSWD: /usr/sbin/update-alternatives --set php /usr/bin/php[
 # Disk usage / mailbox usage / backups: read-only size queries. Paths are
 # anchored and the code always passes `--` so no option injection is possible.
 
-# Panel self-backup: dump the panel database as the postgres superuser, and
-# copy config/ssl into the staging dir.
-amira ALL=(postgres) NOPASSWD: /usr/bin/pg_dump amira_solo
+# Panel self-backup: the database is dumped through the panel's own login
+# (no rule); config/ssl are copied into the staging dir.
 # Account backups (create + restore): exact `cp -aT --` shapes between the
 # tenant tree / maildirs and the backup staging area, nothing else.
 # WordPress helper: stage a generated file in /tmp, then install it as root.
@@ -7193,7 +7195,7 @@ pins_sql() {
 psql_as_postgres() { # <database> <psql args...>
     local d="$1"; shift
     runuser -u postgres -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C PGOPTIONS="$PINNED_OPTIONS" PGCLIENTENCODING=UTF8 PGCONNECT_TIMEOUT=10 \
-        psql -X -q -At -p "$PORT" -v ON_ERROR_STOP=1 -d "$d" "$@"
+        psql -X -w -q -At -p "$PORT" -v ON_ERROR_STOP=1 -d "$d" "$@"
 }
 
 # The change session (SQL on stdin): a deadlock or a lock timeout that still

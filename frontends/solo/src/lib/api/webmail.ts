@@ -463,6 +463,13 @@ async function parseError(res: Response): Promise<WebmailApiError> {
 	return new WebmailApiError(message, res.status, code, retryAfter);
 }
 
+/** One webmail API call: the session cookie and CSRF header, a 401 sends
+ * the page to the login, any other failure throws a WebmailApiError (status
+ * 0: network). */
+export async function webmailRequest<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, opts: RequestOptions = {}): Promise<T> {
+	return request<T>(method, path, opts);
+}
+
 async function request<T>(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, opts: RequestOptions = {}): Promise<T> {
 	const headers: Record<string, string> = { Accept: 'application/json' };
 	if (method !== 'GET') headers['X-Amira-Webmail'] = '1';

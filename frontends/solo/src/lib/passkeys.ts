@@ -138,23 +138,117 @@ export async function passkeySignIn(): Promise<string> {
 		}
 	})) as PublicKeyCredential | null;
 	if (!got) throw new Error('No passkey was chosen.');
-	const response = got.response as AuthenticatorAssertionResponse;
 	const session = await loginPost<{ access_token: string }>('/auth/passkey/finish', {
 		challenge_id: started.challenge_id,
-		credential: {
-			id: got.id,
-			rawId: toBase64Url(got.rawId),
-			type: got.type,
-			extensions: {},
-			response: {
-				authenticatorData: toBase64Url(response.authenticatorData),
-				clientDataJSON: toBase64Url(response.clientDataJSON),
-				signature: toBase64Url(response.signature),
-				userHandle: toBase64Url(response.userHandle)
-			}
-		}
+		credential: assertionJson(got)
 	});
 	return session.access_token;
+}
+
+/** A passkey's signed answer, as the server reads it. */
+function assertionJson(got: PublicKeyCredential) {
+	const response = got.response as AuthenticatorAssertionResponse;
+	return {
+		id: got.id,
+		rawId: toBase64Url(got.rawId),
+		type: got.type,
+		extensions: {},
+		response: {
+			authenticatorData: toBase64Url(response.authenticatorData),
+			clientDataJSON: toBase64Url(response.clientDataJSON),
+			signature: toBase64Url(response.signature),
+			userHandle: toBase64Url(response.userHandle)
+		}
+	};
+}
+
+/** A passkey answer for an AI Guard confirmation (`reauth.passkey`). */
+export interface PasskeyProof {
+	challenge_id: string;
+	credential: ReturnType<typeof assertionJson>;
+}
+
+/**
+ * The one step a passkey confirmation is for. The server keeps it with the
+ * challenge and takes the answer only for that same step.
+ */
+export type ReauthScope =
+	| { kind: 'approve'; action_id: number }
+	| { kind: 'redeem'; token: string }
+	| { kind: 'guard_off' }
+	| { kind: 'canary'; domain: string }
+	| { kind: 'fleet_create' }
+	| { kind: 'fleet_raise'; peer_id: number };
+
+/** Two scopes name the same step. */
+export function sameScope(a: ReauthScope | null, b: ReauthScope | null): boolean {
+	return a !== null && b !== null && JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * This browser can use passkeys here, this page is one of the panel's own
+ * addresses for passkeys, and the signed-in account has one for it.
+ */
+export async function hasPasskeyHere(): Promise<boolean> {
+	if (!passkeysSupported()) return false;
+	try {
+		const host = window.location.hostname.toLowerCase().replace(/\.+$/, '');
+		const [where, keys] = await Promise.all([
+			api.get<{ allowed: boolean }>(`/admin/guard/reauth/passkey/allowed?origin=${encodeURIComponent(window.location.origin)}`),
+			passkeyApi.list()
+		]);
+		return where.allowed && keys.some((p) => p.rp_id === host);
+	} catch {
+		return false;
+	}
+}
+
+/** The confirmation was stopped (dialog closed, another step chosen). */
+export class PasskeyCancelled extends Error {
+	constructor() {
+		super('The passkey confirmation was stopped.');
+		this.name = 'PasskeyCancelled';
+	}
+}
+
+/**
+ * Confirm one AI Guard step (`scope`) with one of the signed-in account's
+ * passkeys (the device checks fingerprint, face or PIN). Send the result as
+ * `reauth: { passkey }` with that same step, from this session, within two
+ * minutes; it works once. `signal` stops the browser's passkey prompt; a
+ * stopped confirmation throws {@link PasskeyCancelled}.
+ */
+export async function passkeyConfirm(scope: ReauthScope, signal?: AbortSignal): Promise<PasskeyProof> {
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	let started: { challenge_id: string; options: any };
+	try {
+		started = await api.post('/admin/guard/reauth/passkey/start', { scope }, { signal });
+	} catch (err) {
+		if (signal?.aborted) throw new PasskeyCancelled();
+		throw err;
+	}
+	if (signal?.aborted) throw new PasskeyCancelled();
+	const pk = started.options.publicKey;
+	let got: PublicKeyCredential | null;
+	try {
+		got = (await navigator.credentials.get({
+			signal,
+			publicKey: {
+				...pk,
+				challenge: toBuffer(pk.challenge),
+				allowCredentials: (pk.allowCredentials ?? []).map((c: { id: string }) => ({
+					...c,
+					id: toBuffer(c.id)
+				}))
+			}
+		})) as PublicKeyCredential | null;
+	} catch (err) {
+		if (signal?.aborted) throw new PasskeyCancelled();
+		throw err;
+	}
+	if (signal?.aborted) throw new PasskeyCancelled();
+	if (!got) throw new Error('No passkey was chosen.');
+	return { challenge_id: started.challenge_id, credential: assertionJson(got) };
 }
 
 export const passkeyApi = {

@@ -37,6 +37,7 @@
 	import RichEditor from '$lib/components/webmail/rich-editor.svelte';
 	import ContactsManager from '$lib/components/webmail/contacts-manager.svelte';
 	import FiltersManager from '$lib/components/webmail/filters-manager.svelte';
+	import MiramailApps from '$lib/components/webmail/miramail-apps.svelte';
 	import {
 		normalizeImagePolicy,
 		webmailApi,
@@ -194,6 +195,7 @@
 	let pwError = $state('');
 	let changingPw = $state(false);
 	let logoutAllOpen = $state(false);
+	let appsRefresh = $state(0);
 
 	async function changePassword(e: SubmitEvent) {
 		e.preventDefault();
@@ -216,6 +218,8 @@
 			currentPw = newPw = confirmPw = '';
 			toast.success('Password changed. Other sessions were signed out.');
 			void loadSessions();
+			// A password change ends every MiraMail access too.
+			appsRefresh++;
 		} catch (err) {
 			pwError = err instanceof Error ? err.message : 'Could not change the password';
 		} finally {
@@ -655,6 +659,8 @@
 							<Button variant="outline" onclick={() => (logoutAllOpen = true)} data-testid="wm-logout-all">Sign out everywhere</Button>
 						</Card.Footer>
 					</Card.Root>
+
+					<MiramailApps refresh={appsRefresh} />
 				</Tabs.Content>
 			</Tabs.Root>
 		</div>

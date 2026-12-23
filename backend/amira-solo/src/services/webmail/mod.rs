@@ -412,7 +412,7 @@ impl From<imap::ImapError> for WmError {
                 master_login_alert();
                 Self::mail_unavailable("The mail server refused the webmail service login")
             }
-            E::Connect(msg) | E::Protocol(msg) => {
+            E::Connect(msg) | E::Protocol(msg) | E::TempAuth(msg) => {
                 tracing::warn!(target: LOG_TARGET, error = %msg, "webmail IMAP failure");
                 Self::mail_unavailable("The mail server is not reachable")
             }

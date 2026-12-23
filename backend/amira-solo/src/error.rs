@@ -55,6 +55,10 @@ pub enum AppError {
     /// Refused while a switch between the web servers runs (423).
     #[error("locked: {0}")]
     Locked(String),
+
+    /// Too many tries; the text says how long to wait (429).
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
 }
 
 impl IntoResponse for AppError {
@@ -84,6 +88,7 @@ impl IntoResponse for AppError {
             Self::Validation(msg) => (StatusCode::UNPROCESSABLE_ENTITY, msg.clone()),
             Self::Unavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg.clone()),
             Self::Locked(msg) => (StatusCode::LOCKED, msg.clone()),
+            Self::TooManyRequests(msg) => (StatusCode::TOO_MANY_REQUESTS, msg.clone()),
             Self::SystemCommand(msg) => {
                 tracing::error!(error = %msg, "system command error");
                 (

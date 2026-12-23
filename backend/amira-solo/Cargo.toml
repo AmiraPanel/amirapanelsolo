@@ -1,6 +1,6 @@
 [package]
 name = "amira-solo"
-version = "1.32.0"
+version = "1.33.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -83,6 +83,10 @@ mail-parser.workspace = true
 ammonia.workspace = true
 tokio-native-tls.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+
+[dev-dependencies]
+# Test-only software passkey (routes::passkeys::test_support); already built for webauthn-rs.
+openssl = "0.10"
 
 # Solo Full is built from the proprietary monorepo with `--features full`.
 # This repository has no Full code; `cfg(feature = "full")` blocks that remain

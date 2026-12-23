@@ -30,7 +30,8 @@ export const FULL_ONLY_PATHS = [
 	'/admin/security/bot-protection',
 	'/wordpress/security',
 	'/admin/ai-guard',
-	'/admin/security/ai-actions'
+	'/admin/security/ai-actions',
+	'/admin/email/miramail'
 ];
 
 /** Solo Full feature (as `GET /license/features` names it) behind each page. */
@@ -44,6 +45,9 @@ export const FULL_ONLY_FEATURE: Record<string, string> = {
 	'/wordpress/security': 'wordpress_toolkit',
 	'/admin/ai-guard': 'ai_guard',
 	'/admin/security/ai-actions': 'ai_guard'
+	// '/admin/email/miramail' is NOT gated as a whole: with the licence
+	// feature gone the admin must still revoke, unshare and unlink. The
+	// page itself turns off pairing and adding domains.
 };
 
 /** The Solo Full feature a page needs, if any. */

@@ -81,6 +81,7 @@
 		ArrowRightLeft,
 		FileWarning,
 		Link2Off,
+		Link2,
 		Lock,
 		Key,
 		Zap,
@@ -233,7 +234,8 @@
 				{ title: 'Sent Summary', href: '/admin/email/sent-summary', icon: ArrowRightLeft },
 				{ title: 'Troubleshooter', href: '/admin/email/troubleshoot', icon: SearchCheck },
 				{ title: 'Mailbox Repair', href: '/admin/email/mailbox-repair', icon: FolderCog },
-				{ title: 'IP Pool', href: '/admin/email/ip-pool', icon: Network, fullOnly: true }
+				{ title: 'IP Pool', href: '/admin/email/ip-pool', icon: Network, fullOnly: true },
+				{ title: 'MiraMail Link', href: '/admin/email/miramail', icon: Link2, fullOnly: true }
 			]
 		},
 		{

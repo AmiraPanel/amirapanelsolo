@@ -355,6 +355,11 @@ pub async fn create_domain(
 
     // Check plan domain limits.
     let account = crate::services::accounts::get_account(db, account_id).await?;
+    // Never for an account suspended, being set up or being deleted (a
+    // deletion would find the domain after it had listed the others).
+    if account.status != "active" {
+        return Err(AppError::Conflict(format!("The account is {}: no domain can be added now.", account.status)));
+    }
     if let Some(plan_id) = account.plan_id {
         let plan = crate::services::plans::get_plan(db, plan_id).await?;
         let domain_count: (i64,) =
@@ -1055,7 +1060,11 @@ async fn delete_domain_inner(
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
+    if let Err(e) = tx.commit().await {
+        // Committed or not, unknown: MiraMail grants of its mailboxes follow.
+        crate::services::dovecot::mailbox_grants_follow(db);
+        return Err(e.into());
+    }
     // The DELETE cascaded to the domain's apps (and their ports): re-check
     // loopback balancer backends now that those rows are gone (the earlier
     // re-checks still saw them).

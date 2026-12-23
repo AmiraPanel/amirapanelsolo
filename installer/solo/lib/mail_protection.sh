@@ -278,16 +278,19 @@ file=${2:-/opt/amira-solo/data/mail-shared-addresses}
 case "$ip" in
     '' | *[!0-9a-f.:]*) exit 1 ;;
 esac
-if [ ! -f "$file" ] || [ ! -r "$file" ]; then
-    exit 1
-fi
-now=$(date +%s) || exit 1
-changed=$(stat -c %Y -- "$file" 2>/dev/null) || exit 1
-age=$((now - changed))
-if [ "$age" -lt -60 ] || [ "$age" -gt 900 ]; then
-    exit 1
-fi
-if grep -qxF -- "$ip" "$file"; then
+shared_listed() {
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        return 1
+    fi
+    now=$(date +%s) || return 1
+    changed=$(stat -c %Y -- "$file" 2>/dev/null) || return 1
+    age=$((now - changed))
+    if [ "$age" -lt -60 ] || [ "$age" -gt 900 ]; then
+        return 1
+    fi
+    grep -qxF -- "$ip" "$file"
+}
+if shared_listed; then
     exit 0
 fi
 exit 1
@@ -329,7 +332,18 @@ mail_protection_shared_address() {
     ts="$(mktemp)"; tj="$(mktemp)"; jprev="$(mktemp)"
     mail_protection_shared_script > "$ts"
     mail_protection_shared_jails > "$tj"
-    cmp -s "$ts" "$script" || install -m 0755 -o root -g root "$ts" "$script"
+    # Replaced by a rename in the same folder (fail2ban may be running the
+    # script right now: it sees the old or the new one, never a half one).
+    if ! cmp -s "$ts" "$script"; then
+        local tn
+        if ! { tn="$(mktemp "${script}.XXXXXX")" && cat -- "$ts" > "$tn" && chown root:root "$tn" \
+                && chmod 0755 "$tn" && mv -f -- "$tn" "$script"; }; then
+            [[ -n "${tn:-}" ]] && rm -f -- "$tn"
+            rm -f -- "$ts" "$tj" "$jprev"
+            echo "WARNING: ${script} could not be replaced"
+            return 1
+        fi
+    fi
     fail2ban-client -t >/dev/null 2>&1 && valid_before=1
     cp -a "$jail" "$jprev" 2>/dev/null || : > "$jprev"
     cmp -s "$tj" "$jail" || { mkdir -p /etc/fail2ban/jail.d; install -m 0644 -o root -g root "$tj" "$jail"; changed=1; }
@@ -346,6 +360,7 @@ mail_protection_shared_address() {
     echo "fail2ban: trusted shared mail addresses are not banned for one device's mistakes (dovecot, postfix-sasl, amira-webmail)"
     return 0
 }
+
 
 # Print "<jail>: <files>" for every running jail; returns 1 when a jail that
 # should read log files watches none (fail2ban-client status <jail> shows an

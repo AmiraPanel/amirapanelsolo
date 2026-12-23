@@ -80,8 +80,8 @@ pub fn routes(state: Arc<AppState>) -> Router<Arc<AppState>> {
         .route("/vacation", get(get_vacation).put(put_vacation))
         .route("/filters", get(get_filters).put(put_filters))
         .route("/filters/legacy", put(put_legacy_filters))
-        .route("/events", get(events))
-        .layer(middleware::from_fn_with_state(state.clone(), require_session));
+        .route("/events", get(events));
+    let protected = protected.layer(middleware::from_fn_with_state(state.clone(), require_session));
 
     // Attachments: the cookie, or an inline-image token (see session.rs).
     let attachments = Router::new()
@@ -221,7 +221,7 @@ async fn display_name(state: &AppState, mailbox: &str) -> String {
 }
 
 /// The login-failure line the `amira-webmail` fail2ban jail matches.
-fn log_login_failure(email: &str, ip: &str) {
+pub(crate) fn log_login_failure(email: &str, ip: &str) {
     // Never let user input bend the line: no spaces or control characters.
     let shown: String = email
         .chars()
@@ -236,40 +236,71 @@ fn log_login_failure(email: &str, ip: &str) {
 
 /// How long a login waits for Dovecot's password check before answering
 /// 503 "mail server busy".
-const PASSWORD_CHECK_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const PASSWORD_CHECK_WAIT: Duration = Duration::from_secs(10);
 /// Hard limit of one password check. Longer than the wait on purpose: a
 /// check whose client got the 503 (or went away) still finishes, so a
 /// wrong password is still recorded and logged for fail2ban. Dovecot's
 /// auth-failure penalty is at most 15 s.
-const PASSWORD_CHECK_MAX: Duration = Duration::from_secs(45);
+pub(crate) const PASSWORD_CHECK_MAX: Duration = Duration::from_secs(45);
 
-fn mail_server_busy() -> WmError {
+pub(crate) fn mail_server_busy() -> WmError {
     let mut e = WmError::new(StatusCode::SERVICE_UNAVAILABLE, "The mail server is busy, try again in a moment", "busy");
     e.retry_after = Some(5);
     e
 }
 
 /// Check `password` for `email` with Dovecot, telling it the browser's
-/// address (`ID`). A refusal is recorded against the mailbox and logged
-/// (the fail2ban line) inside a task of its own, so a client that
-/// disconnects mid-check cannot skip the log. With `require_active`, an
-/// unknown or disabled mailbox counts as a refusal (Dovecot is asked
-/// anyway, so timing does not tell which addresses exist).
+/// address (`ID`), AND against the mailbox's stored hash: only the real
+/// mailbox password passes, never a credential Dovecot accepts in its
+/// place (a MiraMail grant, Solo Full). A refusal is recorded against the
+/// mailbox and logged (the fail2ban line) inside a task of its own, so a
+/// client that disconnects mid-check cannot skip the log. With
+/// `require_active`, an unknown or disabled mailbox counts as a refusal
+/// (Dovecot is asked anyway, so timing does not tell which addresses exist).
 ///
 /// `Ok(false)` = refused (already recorded and logged); 503 `busy` when
-/// Dovecot did not answer within [`PASSWORD_CHECK_WAIT`].
-async fn check_password(state: &AppState, wm: &Arc<Webmail>, email: &str, password: String, ip: &str, require_active: bool) -> Res<bool> {
+/// Dovecot did not answer within [`PASSWORD_CHECK_WAIT`]. Every caller
+/// (webmail sign-in, password change, the MiraMail exchange) goes through
+/// here.
+pub(crate) async fn check_password(state: &AppState, wm: &Arc<Webmail>, email: &str, password: String, ip: &str, require_active: bool) -> Res<bool> {
+    Ok(check_mailbox_password(state, wm, email, password, ip, require_active).await?.is_some())
+}
+
+/// Whether `password` is the real password of `email` by its stored hash
+/// (`hash`). A scheme the panel cannot check (an imported MD5-CRYPT, say)
+/// passes on Dovecot's word alone, unless it is a MiraMail grant.
+pub(crate) async fn stored_password_ok(db: &sqlx::PgPool, email: &str, password: &str, hash: &str) -> Result<bool, WmError> {
+    let (p, h) = (password.to_owned(), hash.to_owned());
+    let checked = tokio::task::spawn_blocking(move || crate::services::mail_login_guard::stored_password_matches(&p, &h))
+        .await
+        .map_err(|e| WmError::internal(format!("password hash check: {e}")))?;
+    if let Some(ok) = checked {
+        return Ok(ok);
+    }
+    {
+        let _ = (db, email);
+    }
+    Ok(true)
+}
+
+/// [`check_password`], answering the stored hash that was verified
+/// (`Some`) or `None` when refused: the MiraMail exchange binds its code to
+/// that very password (Solo Full).
+pub(crate) async fn check_mailbox_password(
+    state: &AppState,
+    wm: &Arc<Webmail>,
+    email: &str,
+    password: String,
+    ip: &str,
+    require_active: bool,
+) -> Res<Option<String>> {
     let (wm, db, email, ip) = (Arc::clone(wm), state.db.clone(), email.to_owned(), ip.to_owned());
     let task = tokio::spawn(async move {
-        let active: Result<bool, sqlx::Error> = if require_active {
-            sqlx::query_as::<_, (bool,)>("SELECT COALESCE(is_active, TRUE) FROM email_accounts WHERE lower(email) = $1")
+        let row: Result<Option<(bool, String)>, sqlx::Error> =
+            sqlx::query_as("SELECT COALESCE(is_active, TRUE), password_hash FROM email_accounts WHERE lower(email) = $1")
                 .bind(&email)
                 .fetch_optional(&db)
-                .await
-                .map(|r| matches!(r, Some((true,))))
-        } else {
-            Ok(true)
-        };
+                .await;
         let checked = tokio::time::timeout(PASSWORD_CHECK_MAX, imap::verify_password(&wm.cfg, &email, &password, Some(&ip))).await;
         let password_ok = match checked {
             Ok(Ok(ok)) => ok,
@@ -277,17 +308,21 @@ async fn check_password(state: &AppState, wm: &Arc<Webmail>, email: &str, passwo
             Ok(Err(e)) => return Err(WmError::from(e)),
             Err(_) => return Err(mail_server_busy()),
         };
-        match (password_ok, active) {
-            (true, Ok(true)) => {
-                wm.mailbox_failures.clear(&email);
-                Ok(true)
-            }
-            (true, Err(e)) => Err(WmError::from(e)),
-            (false, _) | (true, Ok(false)) => {
-                wm.mailbox_failures.record(&email);
-                log_login_failure(&email, &ip);
-                Ok(false)
-            }
+        let row = row.map_err(WmError::from)?;
+        let grants_possible = false;
+        let stored_ok = match (&row, password_ok) {
+            (Some((_, hash)), true) if grants_possible => stored_password_ok(&db, &email, &password, hash).await?,
+            (Some(_), true) => true,
+            _ => false,
+        };
+        let active = row.as_ref().is_some_and(|(a, _)| *a) || !require_active;
+        if password_ok && stored_ok && active {
+            wm.mailbox_failures.clear(&email);
+            Ok(row.map(|(_, hash)| hash))
+        } else {
+            wm.mailbox_failures.record(&email);
+            log_login_failure(&email, &ip);
+            Ok(None)
         }
     });
     match tokio::time::timeout(PASSWORD_CHECK_WAIT, task).await {

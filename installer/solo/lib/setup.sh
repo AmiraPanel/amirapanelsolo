@@ -286,6 +286,7 @@ setup_webmail() {
     WEBMAIL_NO_RELOAD=1 install_amira_webmail || log_warn "Amira Webmail setup needs attention (see above) — mail itself works"
 }
 
+
 # ─── Systemd Unit ────────────────────────────────────────────────────
 
 setup_systemd_unit() {
@@ -300,7 +301,7 @@ setup_systemd_unit() {
     cat > /etc/systemd/system/amira-solo.service <<EOF
 [Unit]
 Description=Amira Solo Panel Server
-After=network.target postgresql.service mysql.service nginx.service
+After=network.target postgresql.service mysql.service nginx.service dovecot.service
 Wants=postgresql.service mysql.service nginx.service
 
 [Service]
@@ -463,6 +464,9 @@ build_and_deploy() {
     log_step "Building backend (this may take several minutes on first build)..."
     sudo -u "$BUILD_USER" bash -c "
         source \"\$HOME/.cargo/env\" 2>/dev/null
+        # Every build must succeed: a failed panel build is never hidden
+        # by a later one that works.
+        set -e
         cd '${PROJECT_DIR}/backend'
         cargo build --release --bin amira-solo
     " || {
@@ -509,20 +513,235 @@ build_and_deploy() {
 
 # ─── Migrations ───────────────────────────────────────────────────────
 
+# The panel's database as the panel's role (see upgrade.sh: panel_db_run):
+# lib/panel-db.py (this release's, beside this file) reads the address
+# lib/postgresql.sh saved (the credentials file's DATABASE_URL; solo.toml
+# once written) as the panel reads it, and starts <program> as <user> with
+# it in the environment only. panel_db_super: as postgres, always
+# amira_solo in the local main cluster (the ownership hand-over); refused
+# when the address names any other database.
+PANEL_DB_HELPER="$(dirname "${BASH_SOURCE[0]}")/panel-db.py"
+panel_db_run() { # <user|-> <program> [args...]
+    /usr/bin/python3 -I "$PANEL_DB_HELPER" run "$1" --cred "${AMIRA_HOME}/config/.credentials" \
+        --toml "${AMIRA_HOME}/config/solo.toml" -- "${@:2}"
+}
+panel_db_super() { # <program> [args...]
+    /usr/bin/python3 -I "$PANEL_DB_HELPER" super --cred "${AMIRA_HOME}/config/.credentials" \
+        --toml "${AMIRA_HOME}/config/solo.toml" -- "$@"
+}
+panel_psql() { panel_db_run "${AMIRA_USER:-amira}" psql -X -w "$@"; }
+# build_user_sqlx <user>: the absolute path of sqlx-cli as <user> finds it
+# (PATH and ~/.cargo/env of that user's own, no database settings in its
+# environment). It then runs by that path, with no home folder (panel-db.py
+# run).
+build_user_sqlx() {
+    local p
+    p="$(cd / && runuser -u "$1" -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME="$(getent passwd "$1" | cut -d: -f6)" \
+        /bin/bash -c 'source "$HOME/.cargo/env" 2>/dev/null; command -v sqlx' 2>/dev/null)" || return 1
+    [[ "$p" == /* && -f "$p" && -x "$p" ]] || return 1
+    printf '%s\n' "$p"
+}
+
+# Objects of the panel's database that a superuser made (every migration
+# of earlier panels ran as postgres) go to the database's owner, the panel's
+# role, so that everything later runs as that role: schemas (public to
+# pg_database_owner, as PostgreSQL 15 makes it), tables, views, sequences
+# not tied to a column, partitions, types and domains, functions,
+# aggregates and procedures, operators, collations, conversions, text
+# search dictionaries and configurations, extended statistics. Default
+# privileges a superuser set for its own future objects (1.32 and earlier:
+# ALTER DEFAULT PRIVILEGES ... GRANT ... TO amira_solo) are revoked: no
+# superuser makes objects there any more, and a dump with them does not
+# restore as the panel's role. Catalog changes only (ALTER ... OWNER, ALTER
+# DEFAULT PRIVILEGES): no code of the database runs, only pg_catalog is
+# searched, the session's settings are fixed here (the database's owner
+# may set defaults for its database), extension members stay with their
+# extension. Idempotent; nothing to do once done.
+panel_db_take_ownership() {
+    # As postgres on the local socket, to amira_solo in the main cluster
+    # (panel-db.py super: fixed there, never from the panel's files). The
+    # database must be owned by the panel's role, named here, not read.
+    local panel_role="amira_solo"
+    PGOPTIONS="-c search_path=pg_catalog -c role=none -c default_transaction_read_only=off -c standard_conforming_strings=on -c lock_timeout=30s -c statement_timeout=0 -c idle_in_transaction_session_timeout=0" \
+        panel_db_super psql -X -w -q -v ON_ERROR_STOP=1 -v panel_role="$panel_role" <<'SQL'
+SELECT pg_catalog.set_config('amira.panel_role', :'panel_role', false) \gset amira_
+DO $$
+DECLARE
+    expected_owner TEXT := pg_catalog.current_setting('amira.panel_role');
+    owner_name TEXT;
+    owner_super BOOLEAN;
+    r RECORD;
+BEGIN
+    BEGIN
+        PERFORM set_config('transaction_timeout', '0', true);
+    EXCEPTION WHEN undefined_object THEN NULL;
+    END;
+    IF current_database() = ANY (ARRAY['postgres', 'template0', 'template1']) THEN
+        RAISE EXCEPTION 'refused: % is a system database, not the panel''s', current_database();
+    END IF;
+    SELECT o.rolname, o.rolsuper INTO owner_name, owner_super
+      FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba
+     WHERE d.datname = current_database();
+    IF owner_super OR owner_name IS DISTINCT FROM expected_owner THEN
+        RAISE EXCEPTION 'refused: the database % is owned by % (a superuser: %), not by the panel''s role %', current_database(), owner_name, coalesce(owner_super, false), expected_owner
+            USING HINT = format('Give it to the panel''s role (as postgres: ALTER DATABASE %I OWNER TO %I), then run this again.', current_database(), expected_owner);
+    END IF;
+    -- Schemas.
+    FOR r IN
+        SELECT n.nspname
+          FROM pg_namespace n JOIN pg_roles o ON o.oid = n.nspowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_namespace'::regclass AND e.objid = n.oid AND e.deptype = 'e')
+    LOOP
+        IF r.nspname = 'public' THEN
+            EXECUTE 'ALTER SCHEMA public OWNER TO pg_database_owner';
+        ELSE
+            EXECUTE format('ALTER SCHEMA %I OWNER TO %I', r.nspname, owner_name);
+        END IF;
+    END LOOP;
+    -- Default privileges of superusers: every grant to another role
+    -- (in a schema), every grant to another named role (database-wide).
+    FOR r IN
+        SELECT DISTINCT pg_get_userbyid(d.defaclrole) AS rname, n.nspname, d.defaclobjtype AS t, a.grantee
+          FROM pg_default_acl d
+          JOIN pg_roles o ON o.oid = d.defaclrole
+          LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
+          CROSS JOIN LATERAL aclexplode(d.defaclacl) a
+         WHERE o.rolsuper AND a.grantee <> d.defaclrole
+           AND (d.defaclnamespace <> 0 OR a.grantee <> 0)
+    LOOP
+        EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I%s REVOKE ALL ON %s FROM %s',
+            r.rname,
+            CASE WHEN r.nspname IS NULL THEN '' ELSE format(' IN SCHEMA %I', r.nspname) END,
+            CASE r.t WHEN 'r' THEN 'TABLES' WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'FUNCTIONS' WHEN 'T' THEN 'TYPES' ELSE 'SCHEMAS' END,
+            CASE WHEN r.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(r.grantee)) END);
+    END LOOP;
+    -- Relations (a sequence that belongs to a column follows its table).
+    FOR r IN
+        SELECT c.oid::regclass::text AS name
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+          JOIN pg_roles o ON o.oid = c.relowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND c.relkind = ANY (ARRAY['r', 'p', 'v', 'm', 'f', 'S']::"char"[])
+           AND NOT EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = 'pg_class'::regclass AND e.objid = c.oid AND e.deptype = 'e')
+           AND NOT (c.relkind = 'S' AND EXISTS (
+                    SELECT 1 FROM pg_depend e
+                     WHERE e.classid = 'pg_class'::regclass AND e.objid = c.oid
+                       AND e.refclassid = 'pg_class'::regclass AND e.deptype = ANY (ARRAY['a', 'i']::"char"[])))
+    LOOP
+        EXECUTE format('ALTER TABLE %s OWNER TO %I', r.name, owner_name);
+    END LOOP;
+    -- Types, domains and ranges (an array type follows its element type; a
+    -- table's row type follows the table). Here and for multiranges and
+    -- functions, "an extension's" also covers what PostgreSQL made for an
+    -- extension's object (internal dependencies: a range's multirange and
+    -- constructor functions), which stays with the extension.
+    FOR r IN
+        WITH RECURSIVE ext(classid, objid) AS (
+            SELECT d.classid, d.objid FROM pg_depend d WHERE d.deptype = 'e'
+            UNION
+            SELECT d.classid, d.objid FROM pg_depend d JOIN ext x ON d.refclassid = x.classid AND d.refobjid = x.objid WHERE d.deptype = 'i'
+        )
+        SELECT t.oid::regtype::text AS name, t.typtype
+          FROM pg_type t
+          JOIN pg_namespace n ON n.oid = t.typnamespace
+          JOIN pg_roles o ON o.oid = t.typowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND t.typtype = ANY (ARRAY['c', 'd', 'e', 'r']::"char"[])
+           AND (t.typtype <> 'c' OR EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c'))
+           AND NOT EXISTS (SELECT 1 FROM ext x WHERE x.classid = 'pg_type'::regclass AND x.objid = t.oid)
+    LOOP
+        EXECUTE format('ALTER %s %s OWNER TO %I', CASE WHEN r.typtype = 'd' THEN 'DOMAIN' ELSE 'TYPE' END, r.name, owner_name);
+    END LOOP;
+    -- Multiranges still a superuser's after their ranges moved (PostgreSQL
+    -- 17 and later move them with the range and refuse them on their own;
+    -- 14 to 16 leave them behind).
+    FOR r IN
+        WITH RECURSIVE ext(classid, objid) AS (
+            SELECT d.classid, d.objid FROM pg_depend d WHERE d.deptype = 'e'
+            UNION
+            SELECT d.classid, d.objid FROM pg_depend d JOIN ext x ON d.refclassid = x.classid AND d.refobjid = x.objid WHERE d.deptype = 'i'
+        )
+        SELECT t.oid::regtype::text AS name
+          FROM pg_type t
+          JOIN pg_namespace n ON n.oid = t.typnamespace
+          JOIN pg_roles o ON o.oid = t.typowner
+         WHERE o.rolsuper
+           AND t.typtype = 'm'
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema', 'pg_toast'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND NOT EXISTS (SELECT 1 FROM ext x WHERE x.classid = 'pg_type'::regclass AND x.objid = t.oid)
+    LOOP
+        EXECUTE format('ALTER TYPE %s OWNER TO %I', r.name, owner_name);
+    END LOOP;
+    -- Functions, procedures, aggregates (one without arguments is f(*)).
+    FOR r IN
+        WITH RECURSIVE ext(classid, objid) AS (
+            SELECT d.classid, d.objid FROM pg_depend d WHERE d.deptype = 'e'
+            UNION
+            SELECT d.classid, d.objid FROM pg_depend d JOIN ext x ON d.refclassid = x.classid AND d.refobjid = x.objid WHERE d.deptype = 'i'
+        )
+        SELECT CASE p.prokind WHEN 'p' THEN 'PROCEDURE' WHEN 'a' THEN 'AGGREGATE' ELSE 'FUNCTION' END AS kind,
+               CASE WHEN p.prokind = 'a'
+                    THEN format('%I.%I(%s)', n.nspname, p.proname,
+                                CASE WHEN p.pronargs = 0 THEN '*' ELSE pg_get_function_identity_arguments(p.oid) END)
+                    ELSE p.oid::regprocedure::text END AS name
+          FROM pg_proc p
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          JOIN pg_roles o ON o.oid = p.proowner
+         WHERE o.rolsuper
+           AND n.nspname <> ALL (ARRAY['pg_catalog', 'information_schema'])
+           AND n.nspname !~ '^pg_(toast_)?temp_'
+           AND NOT EXISTS (SELECT 1 FROM ext x WHERE x.classid = 'pg_proc'::regclass AND x.objid = p.oid)
+    LOOP
+        EXECUTE format('ALTER %s %s OWNER TO %I', r.kind, r.name, owner_name);
+    END LOOP;
+    -- Operators, collations, conversions, text search, statistics.
+    FOR r IN
+        SELECT 'OPERATOR' AS kind, x.oid::regoperator::text AS name, x.oid, 'pg_operator'::regclass AS cls, x.oprowner AS own, x.oprnamespace AS nsp FROM pg_operator x
+        UNION ALL
+        SELECT 'COLLATION', format('%I.%I', n.nspname, x.collname), x.oid, 'pg_collation'::regclass, x.collowner, x.collnamespace FROM pg_collation x JOIN pg_namespace n ON n.oid = x.collnamespace
+        UNION ALL
+        SELECT 'CONVERSION', format('%I.%I', n.nspname, x.conname), x.oid, 'pg_conversion'::regclass, x.conowner, x.connamespace FROM pg_conversion x JOIN pg_namespace n ON n.oid = x.connamespace
+        UNION ALL
+        SELECT 'TEXT SEARCH DICTIONARY', x.oid::regdictionary::text, x.oid, 'pg_ts_dict'::regclass, x.dictowner, x.dictnamespace FROM pg_ts_dict x
+        UNION ALL
+        SELECT 'TEXT SEARCH CONFIGURATION', x.oid::regconfig::text, x.oid, 'pg_ts_config'::regclass, x.cfgowner, x.cfgnamespace FROM pg_ts_config x
+        UNION ALL
+        SELECT 'STATISTICS', format('%I.%I', n.nspname, x.stxname), x.oid, 'pg_statistic_ext'::regclass, x.stxowner, x.stxnamespace FROM pg_statistic_ext x JOIN pg_namespace n ON n.oid = x.stxnamespace
+    LOOP
+        CONTINUE WHEN NOT (SELECT o.rolsuper FROM pg_roles o WHERE o.oid = r.own);
+        CONTINUE WHEN (SELECT n.nspname FROM pg_namespace n WHERE n.oid = r.nsp) = ANY (ARRAY['pg_catalog', 'information_schema', 'pg_toast']);
+        CONTINUE WHEN (SELECT n.nspname FROM pg_namespace n WHERE n.oid = r.nsp) ~ '^pg_(toast_)?temp_';
+        CONTINUE WHEN EXISTS (SELECT 1 FROM pg_depend e WHERE e.classid = r.cls AND e.objid = r.oid AND e.deptype = 'e');
+        EXECUTE format('ALTER %s %s OWNER TO %I', r.kind, r.name, owner_name);
+    END LOOP;
+END
+$$;
+SQL
+}
+
 run_migrations() {
     log_step "Running database migrations..."
-
-    local PG_PASSWORD
-    PG_PASSWORD=$(read_credential "PG_PASSWORD")
-    local DATABASE_URL="postgres://amira_solo:${PG_PASSWORD}@localhost/amira_solo"
 
     if [[ "${RELEASE_MODE:-false}" == "true" ]]; then
         # Release mode: run .sql files directly via psql (no sqlx-cli needed)
         log_info "Running migrations via psql (release mode)..."
 
         # Create sqlx migrations tracking table if not exists
-        sudo -u postgres psql amira_solo -c "
-            CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+        # A database a superuser filled before (a reinstall over an older
+        # one) is handed to the panel's role first.
+        local handover
+        handover="$(panel_db_take_ownership 2>&1)" || { log_error "Could not hand the panel database's objects to its role: ${handover}"; return 1; }
+        panel_psql -q -v ON_ERROR_STOP=1 <<'SQL' 2>/dev/null || true
+            CREATE TABLE IF NOT EXISTS public._sqlx_migrations (
                 version BIGINT PRIMARY KEY,
                 description TEXT NOT NULL,
                 installed_on TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -530,7 +749,7 @@ run_migrations() {
                 checksum BYTEA NOT NULL,
                 execution_time BIGINT NOT NULL DEFAULT 0
             );
-        " 2>/dev/null || true
+SQL
 
         # Ensure migration files are readable by postgres user
         chmod 644 "${AMIRA_HOME}/migrations/"*.sql 2>/dev/null || true
@@ -546,18 +765,18 @@ run_migrations() {
             version=$(echo "$filename" | grep -oP '^\d+')
 
             # Skip if already applied
-            if sudo -u postgres psql -t -A amira_solo -c "SELECT 1 FROM _sqlx_migrations WHERE version = ${version};" 2>/dev/null | grep -q 1; then
+            if panel_psql -q -t -A -c "SELECT 1 FROM public._sqlx_migrations WHERE version = ${version};" 2>/dev/null | grep -q 1; then
                 continue
             fi
 
             log_info "  Applying: $filename"
-            if sudo -u postgres psql --set ON_ERROR_STOP=on -1 amira_solo < "$sql_file" 2>&1; then
+            if panel_psql -q -v ON_ERROR_STOP=1 -1 < "$sql_file" 2>&1; then
                 # Record migration (SHA-384 of the file: the checksum sqlx
                 # itself stores, so `sqlx migrate run` accepts these rows)
                 local checksum
                 checksum=$(sha384sum "$sql_file" | awk '{print $1}')
-                sudo -u postgres psql amira_solo -c "
-                    INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                panel_psql -q -v ON_ERROR_STOP=1 <<<"
+                    INSERT INTO public._sqlx_migrations (version, description, success, checksum, execution_time)
                     VALUES (${version}, '${filename%.sql}', true, decode('${checksum}', 'hex'), 0);
                 " 2>/dev/null || true
                 count=$((count + 1))
@@ -567,22 +786,17 @@ run_migrations() {
             fi
         done
 
-        # Grant permissions to the app DB user (tables were created by postgres superuser)
-        sudo -u postgres psql amira_solo -c "
-            GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO amira_solo;
-            GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO amira_solo;
-            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO amira_solo;
-            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO amira_solo;
-        " 2>/dev/null || true
-
         log_success "Database migrations complete ($count applied)"
     else
-        # Source build mode: use sqlx-cli
-        sudo -u "$BUILD_USER" bash -c "
-            source \"\$HOME/.cargo/env\" 2>/dev/null
-            cd '${PROJECT_DIR}/backend/amira-solo'
-            DATABASE_URL='${DATABASE_URL}' sqlx migrate run
-        " || {
+        # Source build mode: sqlx-cli (by its path), as the build user,
+        # connected as the panel's role (the URL in the environment only, the
+        # folder as an argument). A database a superuser filled before is handed over
+        # first.
+        local handover
+        handover="$(panel_db_take_ownership 2>&1)" || { log_error "Could not hand the panel database's objects to its role: ${handover}"; return 1; }
+        local sqlx_bin
+        sqlx_bin="$(build_user_sqlx "$BUILD_USER")" || { log_error "sqlx-cli not found for ${BUILD_USER} (cargo install sqlx-cli)"; return 1; }
+        panel_db_run "$BUILD_USER" "$sqlx_bin" migrate run --source "${PROJECT_DIR}/backend/amira-solo/migrations" || {
             log_error "Migration failed!"
             return 1
         }
@@ -608,9 +822,6 @@ create_admin_account() {
 
     # Insert admin account directly via psql using bcrypt hash
     {
-        local PG_PASSWORD
-        PG_PASSWORD=$(read_credential "PG_PASSWORD")
-
         # Install python3-bcrypt if not already available
         /usr/bin/python3 -I -c "import bcrypt" 2>/dev/null || {
             apt_install python3-bcrypt 2>/dev/null || pip3 install bcrypt 2>/dev/null || true
@@ -656,19 +867,19 @@ print(hashed.decode('utf-8'))
 
             # Get the Solo plan ID
             local plan_id
-            plan_id=$(sudo -u postgres psql -t -A amira_solo -c "SELECT id FROM plans LIMIT 1;" 2>/dev/null)
+            plan_id=$(panel_psql -q -t -A -c "SELECT id FROM public.plans LIMIT 1;" 2>/dev/null)
 
             # Use dollar-quoting ($$) to safely pass bcrypt hash containing $ characters
             # Use ON CONFLICT (username) to be idempotent across hostname changes on re-install
-            sudo -u postgres psql amira_solo -c "
-                INSERT INTO accounts (id, username, email, password_hash, role, status, system_username, home_directory, plan_id, created_at, updated_at)
+            panel_psql -q -v ON_ERROR_STOP=1 <<<"
+                INSERT INTO public.accounts (id, username, email, password_hash, role, status, system_username, home_directory, plan_id, created_at, updated_at)
                 VALUES (gen_random_uuid(), 'admin', 'admin@${server_hostname}', \$\$${password_hash}\$\$, 'admin', 'active', 'usr_admin', '/home/usr_admin', '${plan_id}', NOW(), NOW())
                 ON CONFLICT (username) DO UPDATE SET email = EXCLUDED.email, password_hash = EXCLUDED.password_hash;
             " 2>/dev/null || log_warn "Admin account may already exist"
 
             # Set hostname but leave setup_completed = false so the setup wizard runs on first login
-            sudo -u postgres psql amira_solo -c "
-                UPDATE panel_settings SET value = '${server_hostname}' WHERE key = 'hostname';
+            panel_psql -q -v ON_ERROR_STOP=1 <<<"
+                UPDATE public.panel_settings SET value = '${server_hostname}' WHERE key = 'hostname';
             " 2>/dev/null || true
         else
             log_warn "Could not generate bcrypt hash — install python3-bcrypt and re-run"
@@ -736,11 +947,9 @@ solo_product_version() {
 }
 
 send_install_telemetry() {
-    local PG_PASSWORD
-    PG_PASSWORD=$(read_credential "PG_PASSWORD")
 
     if telemetry_opted_out; then
-        PGPASSWORD="${PG_PASSWORD}" psql -U amira_solo -h localhost -d amira_solo -c "
+        panel_psql -q -c "
             INSERT INTO panel_settings (key, value, category)
             VALUES ('telemetry_enabled', 'false', 'telemetry')
             ON CONFLICT (key) DO UPDATE SET value = 'false';
@@ -758,7 +967,7 @@ send_install_telemetry() {
         INSTALL_ID=$(cat /proc/sys/kernel/random/uuid)
 
         # Persist installation_id and telemetry_enabled in panel_settings
-        PGPASSWORD="${PG_PASSWORD}" psql -U amira_solo -h localhost -d amira_solo -c "
+        panel_psql -q -c "
             INSERT INTO panel_settings (key, value, category) VALUES
                 ('installation_id', '${INSTALL_ID}', 'telemetry'),
                 ('telemetry_enabled', 'true', 'telemetry')
@@ -781,7 +990,7 @@ send_install_telemetry() {
 
         # Read license key if set
         local LICENSE_KEY=""
-        LICENSE_KEY=$(PGPASSWORD="${PG_PASSWORD}" psql -t -A -U amira_solo -h localhost -d amira_solo -c \
+        LICENSE_KEY=$(panel_psql -q -t -A -c \
             "SELECT value FROM panel_settings WHERE key = 'license_key';" 2>/dev/null || echo "")
 
         local PRODUCT_VERSION

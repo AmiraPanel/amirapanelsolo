@@ -161,7 +161,9 @@ pub async fn email_create_account(
             .map(|v| v as i32),
     };
 
-    let account = email::create_account(&state.db, user.id, domain.id, req, email_config).await?;
+    // The mailbox belongs to the domain's hosting account (as the REST
+    // route does), never to the admin who called the tool.
+    let account = email::create_account(&state.db, domain.account_id, domain.id, req, email_config).await?;
     let mut out = serde_json::to_value(&account)
         .map_err(|e| AppError::Internal(format!("serialize account: {e}")))?;
     let report = crate::services::mail_dns::after_mailbox_created(state, &domain).await;

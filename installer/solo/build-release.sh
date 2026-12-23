@@ -193,9 +193,14 @@ cp "$SCRIPT_DIR/lib/"*.sh "$RELEASE_DIR/installer/lib/"
 # Python helpers next to the libraries: miraserve-cert.py (MiraServe's
 # certificate copies, installed by lib/miraserve.sh) and safe-fs.py (root
 # file operations in the panel user's folders without following links:
-# lib/setup.sh, lib/nginx.sh, lib/miraserve.sh, the switch script).
+# lib/setup.sh, lib/nginx.sh, lib/miraserve.sh, the switch script) and
+# panel-db.py (the panel database's address, as the panel reads it: the
+# installer and the switch script; upgrade.sh carries its own copy).
 cp "$SCRIPT_DIR/lib/"*.py "$RELEASE_DIR/installer/lib/"
-for f in miraserve-cert.py safe-fs.py; do
+# SQL files the installer applies after the migrations, when there are any
+# (the Community tree has none).
+compgen -G "$SCRIPT_DIR/lib/*.sql" >/dev/null && cp "$SCRIPT_DIR/lib/"*.sql "$RELEASE_DIR/installer/lib/"
+for f in miraserve-cert.py safe-fs.py panel-db.py; do
     [[ -f "$RELEASE_DIR/installer/lib/$f" ]] || { echo "ERROR: installer/lib/$f missing from the release staging dir." >&2; exit 1; }
 done
 # cloudflare-helper.sh: root helper shared with Amira Pro (lib/sudoers.sh

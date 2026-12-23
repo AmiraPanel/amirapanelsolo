@@ -397,6 +397,8 @@ async fn insert_account(
     // Rebuild Postfix maps + Dovecot passwd-file
     postfix::rebuild_all(db, email_config).await.map_err(|e| {
         tracing::error!(error = %e, "Failed to rebuild Postfix maps");
+        // The Dovecot rebuild below is skipped: MiraMail grants follow here.
+        dovecot::mailbox_grants_follow(db);
         AppError::SystemCommand(format!("The change was saved but the mail server was not updated: {e}"))
     })?;
     dovecot::rebuild_and_reload(db, email_config).await.map_err(|e| {
@@ -499,11 +501,21 @@ pub async fn update_account(
     .bind(autoresponder_body.as_deref())
     .bind(domain_id)
     .fetch_one(db)
-    .await?;
+    .await;
+    let acct = match acct {
+        Ok(a) => a,
+        Err(e) => {
+            // Committed or not, unknown: grants that may have ended follow.
+            dovecot::mailbox_grants_follow(db);
+            return Err(e.into());
+        }
+    };
 
     // Rebuild maps
     postfix::rebuild_all(db, email_config).await.map_err(|e| {
         tracing::error!(error = %e, "Failed to rebuild Postfix maps");
+        // The Dovecot rebuild below is skipped: MiraMail grants follow here.
+        dovecot::mailbox_grants_follow(db);
         AppError::SystemCommand(format!("The change was saved but the mail server was not updated: {e}"))
     })?;
     dovecot::rebuild_and_reload(db, email_config).await.map_err(|e| {
@@ -564,7 +576,14 @@ pub async fn set_mailbox_password(
     .bind(email)
     .bind(&hash)
     .execute(db)
-    .await?;
+    .await;
+    let r = match r {
+        Ok(r) => r,
+        Err(e) => {
+            dovecot::mailbox_grants_follow(db);
+            return Err(e.into());
+        }
+    };
     if r.rows_affected() == 0 {
         return Err(AppError::NotFound);
     }
@@ -603,10 +622,10 @@ pub async fn delete_account(
 ) -> Result<(), AppError> {
     let existing = get_account(db, email_id, domain_id).await?;
 
-    sqlx::query("DELETE FROM email_accounts WHERE id = $1")
-        .bind(email_id)
-        .execute(db)
-        .await?;
+    if let Err(e) = sqlx::query("DELETE FROM email_accounts WHERE id = $1").bind(email_id).execute(db).await {
+        dovecot::mailbox_grants_follow(db);
+        return Err(e.into());
+    }
 
     // Webmail sessions, contacts and settings of the mailbox go with it.
     crate::services::webmail::on_mailbox_deleted(db, &existing.email).await;
@@ -645,6 +664,8 @@ pub async fn delete_account(
     // Rebuild maps
     postfix::rebuild_all(db, email_config).await.map_err(|e| {
         tracing::error!(error = %e, "Failed to rebuild Postfix maps");
+        // The Dovecot rebuild below is skipped: MiraMail grants follow here.
+        dovecot::mailbox_grants_follow(db);
         AppError::SystemCommand(format!("The change was saved but the mail server was not updated: {e}"))
     })?;
     dovecot::rebuild_and_reload(db, email_config).await.map_err(|e| {
@@ -1471,7 +1492,12 @@ pub static RUNTIME_CONFIG: std::sync::OnceLock<EmailConfig> = std::sync::OnceLoc
 pub async fn cleanup_deleted_domain(db: &PgPool, domain_name: &str) {
     // Webmail sessions, contacts and settings of the domain's mailboxes.
     crate::services::webmail::on_domain_deleted(db, domain_name).await;
-    let Some(config) = RUNTIME_CONFIG.get() else { return };
+    let Some(config) = RUNTIME_CONFIG.get() else {
+        // No mail configuration, so no Dovecot rebuild to carry it: MiraMail
+        // grants of the domain's mailboxes (ended by the delete) follow here.
+        dovecot::mailbox_grants_follow(db);
+        return;
+    };
     if domain_name.is_empty() || domain_name.contains('/') || domain_name.starts_with('.') {
         return;
     }
